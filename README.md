@@ -54,9 +54,21 @@ time of day matters. For a new beach: `find_spot` → confirm → `describe_spot
 
 ## Install
 
-The server is published on [PyPI](https://pypi.org/project/surf-pal/). There is no
-separate install step: `uvx` comes with [uv](https://docs.astral.sh/uv/) and fetches
-the package the first time your client starts it.
+The server is published on [PyPI](https://pypi.org/project/surf-pal/). Run it with:
+
+```sh
+uvx surf-pal
+```
+
+Or install the command once:
+
+```sh
+uv tool install surf-pal
+```
+
+`uvx` and `uv` come from [uv](https://docs.astral.sh/uv/), and `uvx` caches the
+package on first use. The server speaks MCP over stdio, so running it in a terminal
+waits for a client instead of printing anything - that is expected.
 
 You need a free key from <https://stormglass.io> (10 requests/day).
 
@@ -71,7 +83,7 @@ cp .env.example .env      # paste your key
 
 ## Connect
 
-Add this to your MCP client - this is the install, there is nothing else to run:
+The config just tells your client to run the command above. Add this:
 
 ```json
 {
