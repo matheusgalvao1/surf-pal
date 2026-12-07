@@ -54,13 +54,19 @@ def _body(text: str) -> str:
 def test_skill_has_valid_frontmatter() -> None:
     fields = _frontmatter(SKILL.read_text(encoding="utf-8"))
     assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", fields["name"])
-    assert fields["name"] == "surf-pal"
+    assert fields["name"] == SKILL.parent.name
 
     description = fields["description"]
     assert 80 <= len(description) <= 1024
     assert "surf" in description.lower()
     # The skill is useless without the server, so the description says so.
     assert "MCP server" in description
+
+    # Optional per the spec, but present here because the skill needs a server.
+    compatibility = fields["compatibility"]
+    assert 1 <= len(compatibility) <= 500
+    assert "MCP server" in compatibility
+    assert fields["license"] == "MIT"
 
 
 def test_skill_stays_small_enough_to_load() -> None:
