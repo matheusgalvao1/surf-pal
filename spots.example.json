@@ -1,0 +1,60 @@
+{
+  "_readme": "Copy to spots.json and edit. Coordinates are approximate: check them on a map. facing_degrees is the compass direction the break looks at (waves arrive from roughly that direction); offshore_wind_from is the direction the wind should come FROM for clean waves. ideal_swell_height_m and ideal_swell_period_s are [min, max]. Optional top-level \"default\": \"spot-key\" makes one break the one used when a tool is called without coordinates; the agent can also set this via set_default_spot.",
+  "spots": {
+    "itacoatiara": {
+      "name": "Itacoatiara",
+      "aliases": ["ita"],
+      "lat": -22.9736,
+      "lng": -43.0333,
+      "facing_degrees": 170,
+      "offshore_wind_from": 350,
+      "ideal_swell_height_m": [1.0, 2.0],
+      "ideal_swell_period_s": [9, 15],
+      "notes": "Niterói, RJ. Beach break with lefts and rights; handles bigger S/SE swell."
+    },
+    "saquarema": {
+      "name": "Itaúna (Saquarema)",
+      "aliases": ["itauna"],
+      "lat": -22.9347,
+      "lng": -42.4844,
+      "facing_degrees": 160,
+      "offshore_wind_from": 340,
+      "ideal_swell_height_m": [1.2, 2.5],
+      "ideal_swell_period_s": [10, 16],
+      "notes": "RJ. Consistent point/beach breaks; offshore from N/NW."
+    },
+    "joaquina": {
+      "name": "Joaquina",
+      "aliases": ["joaca"],
+      "lat": -27.63,
+      "lng": -48.447,
+      "facing_degrees": 90,
+      "offshore_wind_from": 270,
+      "ideal_swell_height_m": [1.0, 2.2],
+      "ideal_swell_period_s": [9, 15],
+      "notes": "Florianópolis, SC. East-facing beach break; offshore from W."
+    },
+    "praia-do-rosa": {
+      "name": "Praia do Rosa",
+      "aliases": ["rosa"],
+      "lat": -28.1265,
+      "lng": -48.6477,
+      "facing_degrees": 85,
+      "offshore_wind_from": 265,
+      "ideal_swell_height_m": [1.0, 2.0],
+      "ideal_swell_period_s": [9, 15],
+      "notes": "Imbituba, SC. Sheltered beach break; morning offshore is the call."
+    },
+    "maresias": {
+      "name": "Maresias",
+      "aliases": ["maresias-sp"],
+      "lat": -23.789,
+      "lng": -45.569,
+      "facing_degrees": 135,
+      "offshore_wind_from": 315,
+      "ideal_swell_height_m": [0.9, 2.0],
+      "ideal_swell_period_s": [8, 14],
+      "notes": "São Sebastião, SP. Beach break; often smaller than the forecast at the buoy."
+    }
+  }
+}

@@ -1,0 +1,133 @@
+# Surf Pal
+
+An MCP server that turns [Stormglass](https://stormglass.io) marine data into surf
+forecast answers: waves, swell, wind, tide and water temperature, scored 0-10 with
+a plain-language reason.
+
+```
+surf_forecast(spot="itacoatiara")
+  -> 7.2 ft SSE, 12 s swell, 3 kn offshore
+     score 9.6 / 10 "epic"   best window Mon 20:00 - Tue 02:00
+```
+
+Any MCP-capable agent can use it over stdio. The server fetches one wide forecast
+snapshot per spot, caches it on disk, and answers every follow-up question from
+that copy - so the free tier's 10 requests/day go a long way.
+
+## What it adds over calling the API
+
+Stormglass returns seventeen parameters per hour, per model, in SI units, in UTC,
+with no notion of a break. This server does the interpretation once,
+deterministically:
+
+* **Break-relative judgement** - is the wind offshore for *this* beach, is the
+  swell inside its window?
+* **A single 0-10 score** with the factors behind it, so the answer can be
+  explained or argued with.
+* **A best window** and a per-day rollup, not 240 raw rows to reason over.
+* **Local time and surf units** - "Saturday 06:00, 4 ft, 8 kn" instead of
+  `2026-12-13T09:00:00+00:00`, `1.2`, `4.1`.
+* **Model spread** - every model comes back in the same request, so each hour
+  carries a confidence label for free.
+* **Beach names without a second tool** - `find_spot` resolves "Mariscal,
+  Bombinhas" and `describe_spot` works out which way it faces, so the model never
+  has to invent coordinates or guess the orientation.
+
+## Tools
+
+| Tool | Answers | Cost |
+| --- | --- | --- |
+| `surf_forecast` | Should I surf, where, and when? | 1 request, 0 if cached |
+| `tide_extremes` | When are high and low tide? | 1 |
+| `tide_sea_level` | Is the tide rising or falling? | 1 |
+| `astronomy` | Sunrise, sunset, dawn and moon | 1 |
+| `fetch_point_data` | Anything else (currents, visibility, history) | 1 |
+| `get_elevation` | How deep is the break? | 1 |
+| `find_spot` | Where is this beach? Keyless OSM lookup | 0 |
+| `describe_spot` | Which way does it face, and what is it called? | 0 |
+| `find_tide_stations` | How close is the tide station? | 0 |
+| `list_spots` | Which breaks are saved by name? | 0 |
+| `save_spot` | Save or update your beach, with its orientation | 0 |
+| `set_default_spot` | Make a saved break the daily default | 0 |
+| `check_api_key` | Key valid? How much quota left? | 0 |
+
+Typical flow: `list_spots` → `surf_forecast` → `tide_extremes` or `astronomy` when
+time of day matters. For a new beach: `find_spot` → confirm → `describe_spot` →
+`save_spot` → `surf_forecast`.
+
+## Install
+
+```sh
+uv sync
+cp .env.example .env      # paste your Stormglass API key
+```
+
+Get a key at <https://stormglass.io> (free tier: 10 requests/day). Python 3.11+
+and [uv](https://docs.astral.sh/uv/) are required.
+
+Save your break once and set it as the default, then a bare `surf_forecast()` call
+checks it - no coordinates to remember. You can ask the agent to do it ("save my
+beach: Praia do Rosa, it faces east") or edit `spots.json` yourself. See
+[docs/setup.md](docs/setup.md#saved-spots).
+
+## Connect your client
+
+Point any MCP stdio client at the server command:
+
+```json
+{
+  "mcpServers": {
+    "surf-pal": {
+      "command": "/absolute/path/to/uv",
+      "args": ["run", "--directory", "/absolute/path/to/surf-pal", "surf-pal"],
+      "env": { "SURF_PAL_TIMEZONE": "America/Sao_Paulo" }
+    }
+  }
+}
+```
+
+Use an absolute path to `uv`; most clients don't load your shell profile. The API
+key can live in the client's `env` or in the project's `.env`. Config key names
+differ slightly between clients - the command, args and environment are what
+matter.
+
+See [docs/setup.md](docs/setup.md) for every environment variable, the saved-spot
+file format, and troubleshooting.
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/setup.md](docs/setup.md) | Install, client config, environment, spots, troubleshooting |
+| [docs/tools.md](docs/tools.md) | Every tool: parameters, response fields, examples |
+| [docs/scoring.md](docs/scoring.md) | How the 0-10 score, ratings and confidence work |
+| [docs/quota.md](docs/quota.md) | Request economics, caching, staying inside 10/day |
+
+## Data and attribution
+
+Forecast, tide and astronomy data come from [Stormglass](https://stormglass.io)
+and are subject to their terms. Beach names, coordinates and coastline geometry
+come from [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors,
+available under the ODbL; results shown by this server are derived from that data,
+and any display of them should credit "© OpenStreetMap contributors".
+
+Code is MIT licensed (see [LICENSE](LICENSE)). Lookup results are not stored in
+the repository; `spots.json` is yours and is git-ignored.
+
+## Project layout
+
+```
+src/surf_pal/
+  server.py    MCP server, tools and response shaping
+  client.py    Stormglass HTTP client: typed errors, quota, cache
+  store.py     on-disk forecast snapshots
+  surf.py      scoring, ratings, explanation strings
+  units.py     unit systems, compass points, wind/swell relations
+  timeutil.py  time parsing, timezone-aware labels, window caps
+  config.py    environment settings and spot loading
+  osm.py       keyless geocoding and coastline orientation (OSM)
+  geo.py       distance and station bounding boxes
+tests/         unit and end-to-end tests against a mocked API
+```
+
+Tests never touch the network or your quota: `uv run pytest -q`.
