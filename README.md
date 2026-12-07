@@ -108,7 +108,10 @@ behavior consistent across agents.
 cp -r skills/surf-pal ~/.claude/skills/   # Claude Code and OpenCode both read this
 ```
 
-See [skills/README.md](skills/README.md) for per-client paths.
+Project-scoped installs use `.claude/skills/` or `.opencode/skills/`; OpenCode can
+also read the repo directly with `"skills": ["./skills"]`. The skill's
+`references/` folder holds the deeper material: field-by-field interpretation,
+the exact quota rules, and troubleshooting.
 
 ## Documentation
 
@@ -118,7 +121,6 @@ See [skills/README.md](skills/README.md) for per-client paths.
 | [docs/tools.md](docs/tools.md) | Every tool: parameters, response fields, examples |
 | [docs/scoring.md](docs/scoring.md) | How the 0-10 score, ratings and confidence work |
 | [docs/quota.md](docs/quota.md) | Request economics, caching, staying inside 10/day |
-| [skills/README.md](skills/README.md) | Installing the bundled agent skill |
 
 ## Data and attribution
 
@@ -145,7 +147,7 @@ src/surf_pal/
   osm.py       keyless geocoding and coastline orientation (OSM)
   geo.py       distance and station bounding boxes
 skills/
-  surf-pal/    portable agent skill (SKILL.md)
+  surf-pal/    portable agent skill (SKILL.md + references/)
 tests/         unit and end-to-end tests against a mocked API
 ```
 

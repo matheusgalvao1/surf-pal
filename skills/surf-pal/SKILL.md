@@ -19,6 +19,17 @@ about what to trust and how to say it.
   conditions are not something to recall or infer from a beach's reputation.
 - Never invent coordinates. A beach name goes through `find_spot` first.
 
+## References
+
+Read these when the summary here is not enough. Paths are relative to this file.
+
+- `references/forecast-reading.md` — every field, the rating and confidence bands,
+  and how to phrase uncertainty.
+- `references/quota-and-caching.md` — the exact cost model, stale fallback, and
+  what to say when the quota is gone.
+- `references/troubleshooting.md` — ambiguous names, inland points, missing
+  orientation, failed calls, tides, time and units.
+
 ## Choose the entry point
 
 | The user… | Start with |

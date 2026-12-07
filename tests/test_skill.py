@@ -8,8 +8,9 @@ from pathlib import Path
 import surf_pal.server as server
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills" / "surf-pal" / "SKILL.md"
-SKILL_README = ROOT / "skills" / "README.md"
+SKILL_DIR = ROOT / "skills" / "surf-pal"
+SKILL = SKILL_DIR / "SKILL.md"
+REFERENCES = SKILL_DIR / "references"
 
 CORE_TOOLS = {
     "surf_forecast",
@@ -82,7 +83,19 @@ async def test_every_tool_the_skill_names_exists() -> None:
     assert not unknown, f"skill references tools that do not exist: {sorted(unknown)}"
 
 
-def test_skill_readme_explains_installation() -> None:
-    text = SKILL_README.read_text(encoding="utf-8")
-    assert "~/.claude/skills/" in text
-    assert "SKILL.md" in text
+def test_skill_points_at_every_reference_and_no_more() -> None:
+    body = _body(SKILL.read_text(encoding="utf-8"))
+    linked = set(re.findall(r"references/[a-z0-9-]+\.md", body))
+    on_disk = {f"references/{path.name}" for path in REFERENCES.glob("*.md")}
+    assert on_disk, "expected at least one reference document"
+    assert linked == on_disk, (
+        f"SKILL.md and references/ disagree: linked={sorted(linked)} on_disk={sorted(on_disk)}"
+    )
+
+
+def test_references_are_readable_documents() -> None:
+    for path in sorted(REFERENCES.glob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        assert text.startswith("# "), f"{path.name} needs a level-one title"
+        assert 10 <= len(text.splitlines()) < 300, f"{path.name} is an odd size"
+        assert "TODO" not in text
