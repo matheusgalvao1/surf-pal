@@ -42,6 +42,40 @@ Every forecast reply states its own cost:
 
 `requests_used` is `0` when nothing was fetched.
 
+## When a call costs a request
+
+Only `surf_forecast` reads the snapshot. It answers from disk when **all four** of
+these are true:
+
+1. the same coordinates and `source` were fetched before (coordinates are compared
+   to 4 decimal places, about 11 m),
+2. that snapshot covers the requested window,
+3. it was fetched less than 3 hours ago (`SURF_PAL_SNAPSHOT_TTL`),
+4. `refresh` is not set.
+
+Otherwise the call spends one credit. The 3 hours are measured from the **fetch**,
+not from your last question, so asking every hour does not postpone the refresh.
+
+| You ask | Cost |
+| --- | --- |
+| Another hour, day or interval inside the stored 240 h | 0 |
+| The same spot after a 4-hour gap | 1 |
+| A window past the snapshot's end (e.g. day 11) | 1 |
+| The same place with a different `source` | 1 |
+| A coordinate ~15 m away | 1 - it is a different file |
+| `refresh=true` | 1 |
+
+Everything else calls its own endpoint and is **not** served from the snapshot:
+`tide_extremes`, `tide_sea_level`, `astronomy`, `get_elevation` and
+`fetch_point_data` cost one request per call, however recent the spot's forecast
+is. Identical repeats within 15 minutes are absorbed by the in-memory cache
+(`SURF_PAL_CACHE_TTL`).
+
+`refresh=true` cannot override an exhausted quota: with no credit left it falls
+back to a snapshot up to 48 hours old (`data.stale: true`) or returns the quota
+error. The 00:00 UTC quota reset and the 3-hour snapshot TTL are independent - a
+new quota day does not make old data fresh.
+
 ## Budget arithmetic
 
 | Habit | Requests/day |

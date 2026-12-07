@@ -84,7 +84,7 @@ Notes:
 | `SURF_PAL_CONTACT_EMAIL` | none | Optional contact appended to the OSM User-Agent. |
 | `SURF_PAL_DISABLE_GEOCODER` | off | `1` makes name lookup and coastline derivation fully offline. |
 | `SURF_PAL_CACHE_DIR` | `~/.cache/surf-pal` | Forecast snapshots (pruned after 7 days). |
-| `SURF_PAL_SNAPSHOT_TTL` | `3` | Hours a snapshot is reused before a call refreshes it. |
+| `SURF_PAL_SNAPSHOT_TTL` | `3` | Hours a snapshot is reused, measured from the fetch, before a call refreshes it. |
 | `SURF_PAL_CACHE_TTL` | `900` | Seconds identical HTTP responses are reused in memory. |
 | `STORMGLASS_BASE_URL` | `https://api.stormglass.io/v2` | Override for tests or a proxy. |
 

@@ -11,8 +11,10 @@ surf_forecast(spot="itacoatiara")
 ```
 
 Any MCP-capable agent can use it over stdio. The server fetches one wide forecast
-snapshot per spot, caches it on disk, and answers every follow-up question from
-that copy - so the free tier's 10 requests/day go a long way.
+snapshot per spot (240 h for one credit), caches it on disk, and answers every
+follow-up question from that copy - so the free tier's 10 requests/day go a long
+way. The copy is refreshed by the first call after it turns 3 hours old; asking
+about a new break, or for tide and sun, is what else costs a request.
 
 ## What it adds over calling the API
 

@@ -26,7 +26,9 @@ surf_forecast(spot?, lat?, lng?, start?, end?, hours=120, interval_hours=3,
               source="all", refresh=false, units?, timezone?)
 ```
 
-The main tool. Give a saved `spot` (preferred) or `lat`/`lng`.
+The main tool. Give a saved `spot` (preferred) or `lat`/`lng`. Costs nothing when a
+snapshot less than 3 hours old covers the window, otherwise one request; see
+[quota.md](quota.md#when-a-call-costs-a-request) for the exact rule.
 
 | Parameter | Notes |
 | --- | --- |
@@ -36,7 +38,7 @@ The main tool. Give a saved `spot` (preferred) or `lat`/`lng`.
 | `hours` | Window length when `end` is omitted. Default 120, max 360 (15 days). |
 | `interval_hours` | Sampling step for returned rows. Default 3, use 1 for a session. |
 | `source` | `all` (default, every model plus spread), `sg`, or `sg,ecmwf`. |
-| `refresh` | Force a new request even when a snapshot is cached. Default false. |
+| `refresh` | Force a new request even when a recent snapshot exists. Still limited by quota. Default false. |
 | `units`, `timezone` | Per-call overrides. |
 
 Returns:
