@@ -59,7 +59,8 @@ def test_skill_has_valid_frontmatter() -> None:
     description = fields["description"]
     assert 80 <= len(description) <= 1024
     assert "surf" in description.lower()
-    # The skill is useless without the server, so the description says so.
+    # Naming the server keeps generic surf questions from being answered
+    # from memory, and the requirement itself lives in `compatibility`.
     assert "MCP server" in description
 
     # Optional per the spec, but present here because the skill needs a server.

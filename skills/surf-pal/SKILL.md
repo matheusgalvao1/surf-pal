@@ -1,6 +1,6 @@
 ---
 name: surf-pal
-description: Answer surf questions with the surf-pal MCP server: is it worth paddling out, which day and window are best, tide and daylight, and saving a break by name. Use this whenever the user asks about surfing conditions, waves, swell, wind, water temperature or tides for a beach, including a bare "should I surf?" or a beach name with no coordinates. Requires the surf-pal MCP server; never answer conditions from memory.
+description: Answer surf questions with the surf-pal MCP server: is it worth paddling out, which day and window are best, tide and daylight, and saving a break by name. Use when the user asks about surf conditions, waves, swell, wind, water temperature or tides, including a bare "should I surf?" or a beach name with no coordinates. Never answer conditions from memory.
 license: MIT
 compatibility: Requires the surf-pal MCP server connected over stdio and a Stormglass API key (free tier). Network access is needed for Stormglass; OpenStreetMap lookups are optional and can be disabled, leaving saved spots usable offline.
 ---

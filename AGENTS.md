@@ -98,7 +98,9 @@ detect prose drift, so review it yourself.
 ## Skill constraints
 
 - `SKILL.md` needs YAML frontmatter with `name` (lowercase kebab-case, matching the
-  directory) and `description` (under 1024 characters, says when to trigger).
+  directory) and `description` (under 1024 characters, says what it does and when
+  to trigger). Keep environment requirements in `compatibility`, not in the
+  description.
 - Because this skill cannot work without the server, set `compatibility` (1-500
   characters) to name the MCP server, the API key and the network dependency.
   `license: MIT` matches the repository. Do not add `allowed-tools`: it is
