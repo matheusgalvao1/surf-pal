@@ -29,6 +29,7 @@ surf-pal = "surf_pal.__main__:main"
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    "pyyaml>=6.0",
 ]
 
 [build-system]

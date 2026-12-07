@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 import surf_pal.server as server
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,19 +38,21 @@ TOOL_SUFFIXES = (
 )
 
 
+FRONTMATTER = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
+
+
 def _frontmatter(text: str) -> dict[str, str]:
-    assert text.startswith("---\n"), "SKILL.md must start with YAML frontmatter"
-    _, raw, _body = text.split("---", 2)
-    fields: dict[str, str] = {}
-    for line in raw.strip().splitlines():
-        key, _, value = line.partition(":")
-        fields[key.strip()] = value.strip()
+    match = FRONTMATTER.match(text)
+    assert match, "SKILL.md must start with YAML frontmatter"
+    fields = yaml.safe_load(match.group(1))
+    assert isinstance(fields, dict)
     return fields
 
 
 def _body(text: str) -> str:
-    _, _, body = text.split("---", 2)
-    return body
+    match = FRONTMATTER.match(text)
+    assert match, "SKILL.md must start with YAML frontmatter"
+    return text[match.end() :]
 
 
 def test_skill_has_valid_frontmatter() -> None:

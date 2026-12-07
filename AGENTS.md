@@ -108,8 +108,22 @@ detect prose drift, so review it yourself.
 - Keep `SKILL.md` under 500 lines and cheap to load. Put depth in
   `references/*.md` and link it from the body with a when-to-read hint.
 - Reference paths are relative to `SKILL.md`; they are copied with the directory.
+- `gh skill install` injects source-tracking metadata into the *installed* copy.
+  Never commit an installed copy; `gh skill publish --fix` strips the keys.
 - Do not duplicate the tool reference or quota tables wholesale. Link the judgment,
   not the schema.
+
+## Releases
+
+Tags drive publishing; the runbook is [docs/release.md](docs/release.md).
+
+- `pyproject.toml` is the only version. `__version__` reads installed package
+  metadata, so do not hard-code a second string.
+- A `v*` tag must match the project version; the workflow refuses otherwise.
+- The tag publishes to PyPI and creates the GitHub Release. A published version
+  cannot be replaced - bump and release again instead of moving the tag.
+- `gh skill install` resolves the latest tagged release, so the tag also versions
+  the skill.
 
 ## Definition of done
 

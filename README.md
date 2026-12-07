@@ -59,13 +59,20 @@ time of day matters. For a new beach: `find_spot` → confirm → `describe_spot
 
 ## Install
 
-```sh
-uv sync
-cp .env.example .env      # paste your Stormglass API key
-```
+The server is on PyPI, so there is nothing to clone: your MCP client runs it with
+`uvx`, which comes with [uv](https://docs.astral.sh/uv/) and caches the package on
+first use.
 
-Get a key at <https://stormglass.io> (free tier: 10 requests/day). Python 3.11+
-and [uv](https://docs.astral.sh/uv/) are required.
+Get a key at <https://stormglass.io> (free tier: 10 requests/day).
+
+To work from source instead:
+
+```sh
+git clone https://github.com/matheusgalvao1/surf-pal
+cd surf-pal
+uv sync
+cp .env.example .env      # paste your key
+```
 
 Save your break once and set it as the default, then a bare `surf_forecast()` call
 checks it - no coordinates to remember. You can ask the agent to do it ("save my
@@ -74,7 +81,28 @@ beach: Praia do Rosa, it faces east") or edit `spots.json` yourself. See
 
 ## Connect your client
 
-Point any MCP stdio client at the server command:
+Installed from PyPI, the whole config is:
+
+```json
+{
+  "mcpServers": {
+    "surf-pal": {
+      "command": "uvx",
+      "args": ["surf-pal"],
+      "env": {
+        "STORMGLASS_API_KEY": "your-key-here",
+        "SURF_PAL_TIMEZONE": "America/Sao_Paulo"
+      }
+    }
+  }
+}
+```
+
+Pin a version with `"args": ["surf-pal@0.1.0"]`. With `uvx` the key must be in the
+client's `env`; there is no project `.env` to fall back on.
+
+From a clone, use the absolute path to `uv`, because GUI clients don't load your
+shell profile. The key can then live in `env` or in the project's `.env`:
 
 ```json
 {
@@ -88,10 +116,8 @@ Point any MCP stdio client at the server command:
 }
 ```
 
-Use an absolute path to `uv`; most clients don't load your shell profile. The API
-key can live in the client's `env` or in the project's `.env`. Config key names
-differ slightly between clients - the command, args and environment are what
-matter.
+Config key names differ slightly between clients; the command, args and
+environment are what matter.
 
 See [docs/setup.md](docs/setup.md) for every environment variable, the saved-spot
 file format, and troubleshooting.
@@ -104,14 +130,26 @@ treat the facing direction as a proposal, notice stale data and quota, and answe
 with a decision instead of a data dump. The server works without it; the skill keeps
 behavior consistent across agents.
 
+Install it with the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh skill install matheusgalvao1/surf-pal surf-pal --agent claude-code --scope user
+```
+
+Swap `--agent` for `opencode`, `cursor`, `codex`, `github-copilot` and others.
+`--scope user` installs everywhere; the default, `project`, stays inside the
+current repository. Pin a release with `surf-pal@v0.1.0`, and refresh later with
+`gh skill update surf-pal`.
+
+Without `gh`, copy the directory into your agent's skills folder:
+
 ```sh
 cp -r skills/surf-pal ~/.claude/skills/   # Claude Code and OpenCode both read this
 ```
 
-Project-scoped installs use `.claude/skills/` or `.opencode/skills/`; OpenCode can
-also read the repo directly with `"skills": ["./skills"]`. The skill's
-`references/` folder holds the deeper material: field-by-field interpretation,
-the exact quota rules, and troubleshooting.
+OpenCode can also read the repo directly with `"skills": ["./skills"]`. The
+skill's `references/` folder holds the deeper material: field-by-field
+interpretation, the exact quota rules, and troubleshooting.
 
 ## Documentation
 
@@ -121,6 +159,7 @@ the exact quota rules, and troubleshooting.
 | [docs/tools.md](docs/tools.md) | Every tool: parameters, response fields, examples |
 | [docs/scoring.md](docs/scoring.md) | How the 0-10 score, ratings and confidence work |
 | [docs/quota.md](docs/quota.md) | Request economics, caching, staying inside 10/day |
+| [docs/release.md](docs/release.md) | Maintainer runbook: versioning, PyPI, tags |
 
 ## Contributing
 
