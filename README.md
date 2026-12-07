@@ -96,6 +96,20 @@ matter.
 See [docs/setup.md](docs/setup.md) for every environment variable, the saved-spot
 file format, and troubleshooting.
 
+## Use it as a skill
+
+The repo also ships an agent skill in [`skills/surf-pal/`](skills/surf-pal/SKILL.md)
+that teaches the workflow around the tools: resolve a beach before forecasting,
+treat the facing direction as a proposal, notice stale data and quota, and answer
+with a decision instead of a data dump. The server works without it; the skill keeps
+behavior consistent across agents.
+
+```sh
+cp -r skills/surf-pal ~/.claude/skills/   # Claude Code and OpenCode both read this
+```
+
+See [skills/README.md](skills/README.md) for per-client paths.
+
 ## Documentation
 
 | Document | Contents |
@@ -104,6 +118,7 @@ file format, and troubleshooting.
 | [docs/tools.md](docs/tools.md) | Every tool: parameters, response fields, examples |
 | [docs/scoring.md](docs/scoring.md) | How the 0-10 score, ratings and confidence work |
 | [docs/quota.md](docs/quota.md) | Request economics, caching, staying inside 10/day |
+| [skills/README.md](skills/README.md) | Installing the bundled agent skill |
 
 ## Data and attribution
 
@@ -129,6 +144,8 @@ src/surf_pal/
   config.py    environment settings and spot loading
   osm.py       keyless geocoding and coastline orientation (OSM)
   geo.py       distance and station bounding boxes
+skills/
+  surf-pal/    portable agent skill (SKILL.md)
 tests/         unit and end-to-end tests against a mocked API
 ```
 
