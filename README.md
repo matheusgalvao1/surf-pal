@@ -122,6 +122,12 @@ the exact quota rules, and troubleshooting.
 | [docs/scoring.md](docs/scoring.md) | How the 0-10 score, ratings and confidence work |
 | [docs/quota.md](docs/quota.md) | Request economics, caching, staying inside 10/day |
 
+## Contributing
+
+[AGENTS.md](AGENTS.md) is the contributor guide: layout, commands, conventions and
+the docs/skill sync contract that CI enforces. In short — lint, format, test, and
+update the skill's references when public behavior changes.
+
 ## Data and attribution
 
 Forecast, tide and astronomy data come from [Stormglass](https://stormglass.io)
