@@ -2,10 +2,11 @@
 
 Everything is environment driven so the server can run from any directory:
 
-* ``STORMGLASS_API_KEY`` - required, the Stormglass API key.
+* ``SURF_PAL_PROVIDER``  - forecast provider: ``stormglass`` (default) or ``openmeteo``.
+* ``STORMGLASS_API_KEY`` - required when the provider is Stormglass.
 * ``SURF_PAL_TIMEZONE``  - default IANA timezone for tool output (default ``UTC``).
 * ``SURF_PAL_UNITS``     - default unit system: ``metric``, ``imperial`` or ``surf``.
-* ``SURF_PAL_SOURCE``    - default Stormglass dataset (``sg`` = Stormglass AI).
+* ``SURF_PAL_SOURCE``    - default model selection (provider-specific; ``all`` by default).
 * ``SURF_PAL_SPOTS_FILE``- path to a JSON file of named spots.
 * ``SURF_PAL_CACHE_TTL`` - seconds to reuse identical API responses.
 """
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_SOURCE = "all"
+DEFAULT_PROVIDER = "stormglass"
 DEFAULT_TIMEZONE = "UTC"
 DEFAULT_UNITS = "metric"
 DEFAULT_IDEAL_HEIGHT_M = (0.8, 2.5)
@@ -68,6 +70,10 @@ def get_default_units() -> str:
 
 def get_default_source() -> str:
     return get_setting("SURF_PAL_SOURCE", DEFAULT_SOURCE)
+
+
+def get_provider_name() -> str:
+    return get_setting("SURF_PAL_PROVIDER", DEFAULT_PROVIDER).lower()
 
 
 def get_default_spot() -> str | None:

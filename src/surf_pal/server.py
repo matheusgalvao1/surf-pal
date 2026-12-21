@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import functools
 import os
-from collections import Counter
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
@@ -26,7 +25,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from . import __version__
-from .client import StormglassClient, StormglassError
 from .config import (
     DEFAULT_IDEAL_HEIGHT_M,
     DEFAULT_IDEAL_PERIOD_S,
@@ -44,15 +42,29 @@ from .config import (
     slugify,
     spots_path,
 )
+from .forecast import (
+    astronomy_day_dict,
+    build_surf_hour,
+    sample_hours,
+    strip_private,
+    summarise,
+)
 from .geo import bounding_box, haversine_km
 from .osm import OsmClient, OsmError, normalize_place, shoreline_orientation
+from .providers.base import (
+    AstronomyQuery,
+    Capability,
+    ForecastQuery,
+    Provider,
+    ProviderError,
+    RawPointQuery,
+    TideQuery,
+    UnsupportedCapability,
+)
+from .providers.registry import create_provider
 from .store import SNAPSHOT_MAX_STALE_HOURS, SNAPSHOT_TTL_HOURS, Snapshot, SnapshotStore
-from .surf import dominant_direction, factors, rate, score_hour, swell_off_degrees
 from .timeutil import (
-    api_timestamp,
     clamp_window,
-    day_name,
-    local_date,
     local_iso,
     local_label,
     now_utc,
@@ -61,38 +73,11 @@ from .timeutil import (
 )
 from .units import (
     UnitSystem,
-    compass,
     convert_height,
-    convert_speed,
-    convert_temperature,
     unit_system,
-    wind_relation,
 )
-from .units import swell_alignment as alignment_of
 
 load_dotenv()
-
-#: Parameters fetched for a surf report. One request covers all of them, so asking
-#: for more costs nothing extra.
-SURF_PARAMS = [
-    "swellHeight",
-    "swellPeriod",
-    "swellDirection",
-    "secondarySwellHeight",
-    "secondarySwellPeriod",
-    "secondarySwellDirection",
-    "waveHeight",
-    "wavePeriod",
-    "waveDirection",
-    "windSpeed",
-    "windDirection",
-    "gust",
-    "waterTemperature",
-    "airTemperature",
-    "cloudCover",
-    "precipitation",
-    "seaLevel",
-]
 
 MAX_FORECAST_HOURS = 360  # 15 days, the widest Stormglass horizon
 DEFAULT_WINDOW_HOURS = 120  # 5 days of rows at the default 3-hour step
@@ -194,16 +179,16 @@ mcp = MCPServer(
     ),
 )
 
-_client: StormglassClient | None = None
+_provider: Provider | None = None
 _osm: OsmClient | None = None
 
 
-def get_client() -> StormglassClient:
-    """Lazily created process-wide client (also the seam used by tests)."""
-    global _client
-    if _client is None:
-        _client = StormglassClient()
-    return _client
+def get_provider() -> Provider:
+    """Lazily created process-wide provider (also the seam used by tests)."""
+    global _provider
+    if _provider is None:
+        _provider = create_provider()
+    return _provider
 
 
 def get_osm() -> OsmClient:
@@ -223,10 +208,16 @@ def _tool_errors(fn: Any) -> Any:
             return await fn(*args, **kwargs)
         except ToolError:
             raise
-        except (StormglassError, OsmError, ValueError) as exc:
+        except (ProviderError, OsmError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
     return wrapper
+
+
+def _require_capability(provider: Provider, capability: Capability, tool: str) -> None:
+    """Fail readably when the active provider does not offer a data family."""
+    if capability not in provider.capabilities:
+        raise UnsupportedCapability(provider.name, tool)
 
 
 # -- shared helpers --------------------------------------------------------
@@ -315,53 +306,20 @@ def _window(
     end: str | None,
     hours: int,
     tz: ZoneInfo,
-    max_hours: int = MAX_FORECAST_HOURS,
+    max_hours: int | None = None,
 ) -> tuple[datetime, datetime]:
     """Resolve a requested window, reading naive times in the caller's timezone."""
     start_dt = parse_when(start, default=now_utc(), tz=tz)
     assert start_dt is not None
     end_arg = parse_when(end, tz=tz)
+    if max_hours is None:
+        max_hours = min(MAX_FORECAST_HOURS, get_provider().max_forecast_hours)
     start_dt, end_dt = clamp_window(start_dt, end_arg, hours, max_hours)
     if end_arg is None and end_dt > start_dt:
         # `hours` means "how many hourly readings", and Stormglass treats `end`
         # inclusively, so trim one hour off a computed window.
         end_dt -= timedelta(hours=1)
     return start_dt, end_dt
-
-
-def _num(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
-
-
-def _as_int(value: float | None) -> int | float | None:
-    if value is None:
-        return None
-    return int(value) if float(value).is_integer() else value
-
-
-def _pick(entry: dict[str, Any], field: str, preferred: str | None) -> float | None:
-    """Read a Stormglass parameter that may be a scalar or a ``{source: value}`` map."""
-    value = entry.get(field)
-    scalar = _num(value)
-    if scalar is not None:
-        return scalar
-    if isinstance(value, dict):
-        wanted = _num(value.get(preferred)) if preferred else None
-        if wanted is not None:
-            return wanted
-        samples = [_num(v) for v in value.values()]
-        numbers = [s for s in samples if s is not None]
-        if numbers:
-            return sum(numbers) / len(numbers)
-    return None
-
-
-def _degree(value: float | None) -> int | None:
-    return None if value is None else round(value) % 360
 
 
 def _sample(
@@ -393,18 +351,7 @@ def _units_block(units: UnitSystem) -> dict[str, str]:
 
 
 def _quota_info() -> dict[str, Any] | None:
-    meta = get_client().quota
-    if not isinstance(meta, dict):
-        return None
-    daily = _num(meta.get("dailyQuota"))
-    used = _num(meta.get("requestCount"))
-    info: dict[str, Any] = {"daily": _as_int(daily), "used": _as_int(used)}
-    if daily is not None and used is not None:
-        info["remaining"] = max(0, int(daily - used))
-    return info
-
-
-_ALL_SOURCES = {"all", "any", "*", ""}
+    return get_provider().quota_info()
 
 
 def _snapshot_ttl_hours() -> float:
@@ -418,56 +365,6 @@ def _snapshot_ttl_hours() -> float:
     return SNAPSHOT_TTL_HOURS
 
 
-def _api_source(chosen: str) -> str | None:
-    """Value for the ``source`` query parameter, or None to request every model."""
-    return None if chosen.strip().lower() in _ALL_SOURCES else chosen.strip()
-
-
-def _preferred_source(chosen: str) -> str | None:
-    """Which model's value is shown as *the* forecast."""
-    api_source = _api_source(chosen)
-    if api_source is None:
-        return "sg"
-    return api_source.split(",")[0].strip() or None
-
-
-def _spread(raw: dict[str, Any], field: str) -> tuple[float, float] | None:
-    """Min/max of a parameter across models, when more than one reports it."""
-    value = raw.get(field)
-    if not isinstance(value, dict):
-        return None
-    numbers = sorted(
-        float(item)
-        for item in value.values()
-        if isinstance(item, (int, float)) and not isinstance(item, bool)
-    )
-    if len(numbers) < 2:
-        return None
-    return numbers[0], numbers[-1]
-
-
-def _confidence(primary_m: float | None, spread_m: tuple[float, float]) -> str | None:
-    """How much the models agree on wave height."""
-    if primary_m is None:
-        return None
-    width = spread_m[1] - spread_m[0]
-    if width <= max(0.25, primary_m * 0.2):
-        return "high"
-    if width <= max(0.5, primary_m * 0.4):
-        return "medium"
-    return "low"
-
-
-def _source_names(raw_hours: list[dict[str, Any]]) -> list[str]:
-    names: set[str] = set()
-    for raw in raw_hours[:24]:
-        for field in ("waveHeight", "swellHeight", "windSpeed", "waterTemperature"):
-            value = raw.get(field)
-            if isinstance(value, dict):
-                names.update(str(key) for key in value)
-    return sorted(names)
-
-
 async def _point_snapshot(
     lat: float,
     lng: float,
@@ -477,57 +374,56 @@ async def _point_snapshot(
     *,
     refresh: bool,
 ) -> tuple[Snapshot, int, bool]:
-    """Get a forecast snapshot, spending at most one request.
+    """Get a forecast snapshot, spending at most one wide fetch.
 
     Returns ``(snapshot, requests_used, stale)``. A fresh snapshot (younger than
     ``SNAPSHOT_TTL_HOURS``) costs nothing; otherwise one wide request refreshes it.
     If the daily quota is gone or the API fails, an older snapshot is served
     instead, flagged as stale.
     """
+    provider = get_provider()
+    _require_capability(provider, Capability.FORECAST, "forecast")
     store = SnapshotStore()
-    existing = store.find(lat, lng, source, start, end)
+    existing = store.find(lat, lng, source, start, end, provider=provider.name)
 
     if existing is not None and not refresh and existing.age_hours() <= _snapshot_ttl_hours():
         return existing, 0, False
 
-    client = get_client()
-    if client.quota_exhausted:
+    if provider.quota_exhausted:
         if existing is not None and existing.age_hours() <= SNAPSHOT_MAX_STALE_HOURS:
             return existing, 0, True
         raise ToolError(
-            "Stormglass daily quota is exhausted and no cached snapshot covers that window. "
-            "The quota resets at 00:00 UTC; snapshots already on disk still answer other "
-            "windows of the same spot."
+            f"{provider.display_name} daily quota is exhausted and no cached snapshot covers "
+            "that window. The quota resets at 00:00 UTC; snapshots already on disk still "
+            "answer other windows of the same spot."
         )
 
     requested_hours = int((end - start).total_seconds() // 3600) + 1
-    horizon = min(MAX_FORECAST_HOURS, max(DEFAULT_FETCH_HORIZON, requested_hours))
+    provider_max = min(MAX_FORECAST_HOURS, provider.max_forecast_hours)
+    horizon = min(provider_max, max(DEFAULT_FETCH_HORIZON, requested_hours))
     fetch_start = min(start, now_utc())
     fetch_end = max(end, fetch_start + timedelta(hours=horizon - 1))
-    fetch_end = min(fetch_end, fetch_start + timedelta(hours=MAX_FORECAST_HOURS - 1))
+    fetch_end = min(fetch_end, fetch_start + timedelta(hours=provider_max - 1))
 
     try:
-        payload = await client.get(
-            "/weather/point",
-            {
-                "lat": lat,
-                "lng": lng,
-                "params": SURF_PARAMS,
-                "start": api_timestamp(fetch_start),
-                "end": api_timestamp(fetch_end),
-                "source": _api_source(source),
-            },
+        bundle = await provider.fetch_forecast(
+            ForecastQuery(
+                lat=lat,
+                lng=lng,
+                start=fetch_start,
+                end=fetch_end,
+                model=source,
+            )
         )
-    except StormglassError:
+    except ProviderError:
         if existing is not None and existing.age_hours() <= SNAPSHOT_MAX_STALE_HOURS:
             return existing, 0, True
         raise
 
-    hours = payload.get("hours") or []
-    if not hours:
+    if not bundle.hours:
         raise ToolError(
-            f"Stormglass returned no forecast hours for that point between "
-            f"{api_timestamp(fetch_start)} and {api_timestamp(fetch_end)}. "
+            f"{provider.display_name} returned no forecast hours for that point between "
+            f"{fetch_start.isoformat()} and {fetch_end.isoformat()}. "
             "Check that the coordinates are at sea."
         )
 
@@ -536,11 +432,14 @@ async def _point_snapshot(
         lng=lng,
         source=source,
         fetched_at=now_utc(),
-        hours=hours,
-        meta=payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
+        hours=bundle.hours,
+        meta=bundle.meta,
+        provider=provider.name,
+        models=bundle.models,
+        primary_model=bundle.primary_model,
     )
     store.save(snapshot)
-    return snapshot, 1, False
+    return snapshot, bundle.requests_used, False
 
 
 def _snapshot_block(
@@ -568,230 +467,6 @@ def _spot_block(name: str, lat: float, lng: float, spot: Spot | None) -> dict[st
         block.update(spot.to_dict())
         block["name"] = spot.name
     return block
-
-
-def _build_surf_hour(
-    moment: datetime,
-    raw: dict[str, Any],
-    *,
-    units: UnitSystem,
-    tz: ZoneInfo,
-    preferred: str | None,
-    spot: Spot | None,
-) -> dict[str, Any]:
-    wave_height_m = _pick(raw, "waveHeight", preferred)
-    swell_height_m = _pick(raw, "swellHeight", preferred)
-    wave_period_s = _pick(raw, "wavePeriod", preferred)
-    swell_period_s = _pick(raw, "swellPeriod", preferred)
-    wave_direction = _degree(_pick(raw, "waveDirection", preferred))
-    swell_direction = _degree(_pick(raw, "swellDirection", preferred))
-    secondary_height_m = _pick(raw, "secondarySwellHeight", preferred)
-    secondary_period_s = _pick(raw, "secondarySwellPeriod", preferred)
-    secondary_direction = _degree(_pick(raw, "secondarySwellDirection", preferred))
-    wind_speed_ms = _pick(raw, "windSpeed", preferred)
-    wind_gust_ms = _pick(raw, "gust", preferred)
-    wind_direction = _degree(_pick(raw, "windDirection", preferred))
-    water_c = _pick(raw, "waterTemperature", preferred)
-    air_c = _pick(raw, "airTemperature", preferred)
-    cloud = _pick(raw, "cloudCover", preferred)
-    rain = _pick(raw, "precipitation", preferred)
-    sea_level_m = _pick(raw, "seaLevel", preferred)
-
-    facing = spot.facing_degrees if spot else None
-    offshore_from = spot.offshore_from if spot else None
-    relation = wind_relation(wind_direction, offshore_from)
-    swell_from = swell_direction if swell_direction is not None else wave_direction
-    alignment = alignment_of(swell_from, facing)
-    off_degrees = swell_off_degrees(swell_from, facing)
-
-    height_for_score = wave_height_m if wave_height_m is not None else swell_height_m
-    # Combined wave period is dragged down by local wind waves; the swell period is
-    # the honest signal for how much energy is arriving.
-    period_for_score = swell_period_s if swell_period_s is not None else wave_period_s
-    ideal_height = spot.ideal_swell_height_m if spot else DEFAULT_IDEAL_HEIGHT_M
-    ideal_period = spot.ideal_swell_period_s if spot else DEFAULT_IDEAL_PERIOD_S
-
-    score = score_hour(
-        wave_height_m=height_for_score,
-        wave_period_s=period_for_score,
-        wind_speed_ms=wind_speed_ms,
-        wind_relation=relation,
-        swell_alignment=alignment,
-        ideal_height_m=ideal_height,
-        ideal_period_s=ideal_period,
-    )
-
-    hour: dict[str, Any] = {
-        "time": moment.isoformat(),
-        "time_local": local_iso(moment, tz),
-        "label": local_label(moment, tz),
-        "wave": {
-            "height": convert_height(wave_height_m, units),
-            "period_s": None if wave_period_s is None else round(wave_period_s, 1),
-            "direction_deg": wave_direction,
-            "direction": compass(wave_direction),
-        },
-        "swell": {
-            "height": convert_height(swell_height_m, units),
-            "period_s": None if swell_period_s is None else round(swell_period_s, 1),
-            "direction_deg": swell_direction,
-            "direction": compass(swell_direction),
-        },
-        "wind": {
-            "speed": convert_speed(wind_speed_ms, units),
-            "gust": convert_speed(wind_gust_ms, units),
-            "direction_deg": wind_direction,
-            "direction": compass(wind_direction),
-            "relation": relation,
-        },
-        "water_temperature": convert_temperature(water_c, units),
-        "air_temperature": convert_temperature(air_c, units),
-        "cloud_cover": None if cloud is None else round(cloud),
-        "precipitation": None if rain is None else round(rain, 2),
-        "sea_level": convert_height(sea_level_m, units),
-        "swell_alignment": alignment,
-        "score": score,
-        "rating": rate(
-            score,
-            wave_height_m=height_for_score,
-            wind_speed_ms=wind_speed_ms,
-            wind_relation=relation,
-        ),
-        "factors": factors(
-            wave_height_m=height_for_score,
-            wave_period_s=period_for_score,
-            wind_speed_ms=wind_speed_ms,
-            wind_gust_ms=wind_gust_ms,
-            wind_relation=relation,
-            alignment=alignment,
-            swell_off_degrees=off_degrees,
-            units=units.speed,
-            speed_value=convert_speed(wind_speed_ms, units),
-        ),
-        # Stripped before returning; keeps unit-independent values for summarising.
-        "_height_m": height_for_score,
-    }
-    if secondary_height_m is not None:
-        hour["secondary_swell"] = {
-            "height": convert_height(secondary_height_m, units),
-            "period_s": None if secondary_period_s is None else round(secondary_period_s, 1),
-            "direction_deg": secondary_direction,
-            "direction": compass(secondary_direction),
-        }
-
-    spread: dict[str, list[float]] = {}
-    wave_spread = _spread(raw, "waveHeight")
-    if wave_spread is not None:
-        spread["wave_height"] = [
-            convert_height(wave_spread[0], units) or 0.0,
-            convert_height(wave_spread[1], units) or 0.0,
-        ]
-        hour["confidence"] = _confidence(wave_height_m, wave_spread)
-    swell_period_spread = _spread(raw, "swellPeriod")
-    if swell_period_spread is not None:
-        spread["swell_period"] = [
-            round(swell_period_spread[0], 1),
-            round(swell_period_spread[1], 1),
-        ]
-    wind_spread = _spread(raw, "windSpeed")
-    if wind_spread is not None:
-        spread["wind_speed"] = [
-            convert_speed(wind_spread[0], units) or 0.0,
-            convert_speed(wind_spread[1], units) or 0.0,
-        ]
-    if spread:
-        hour["model_spread"] = spread
-    return hour
-
-
-def _strip_private(hours: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    for hour in hours:
-        hour.pop("_height_m", None)
-    return hours
-
-
-def _best_window(hours: list[dict[str, Any]], tz: ZoneInfo, size: int = 2) -> dict[str, Any] | None:
-    """Best contiguous stretch of sampled hours, by mean score."""
-    scored = [
-        (index, hour)
-        for index, hour in enumerate(hours)
-        if hour.get("score") is not None and hour.get("_height_m") is not None
-    ]
-    if not scored:
-        return None
-    block_size = min(size, len(scored))
-    best: tuple[float, int] | None = None
-    for position in range(len(scored) - block_size + 1):
-        block = scored[position : position + block_size]
-        indices = [index for index, _ in block]
-        if indices != list(range(indices[0], indices[0] + block_size)):
-            continue  # gap in the data, not a real window
-        mean = sum(float(hour["score"]) for _, hour in block) / block_size
-        if best is None or mean > best[0]:
-            best = (mean, position)
-    if best is None:
-        return None
-    mean, position = best
-    block = [hour for _, hour in scored[position : position + block_size]]
-    first, last = block[0], block[-1]
-    start = parse_when(first["time"])
-    end = parse_when(last["time"])
-    assert start is not None and end is not None
-    step = 1.0
-    if len(block) > 1:
-        second = parse_when(block[1]["time"])
-        if second is not None:
-            step = max(1.0, (second - start).total_seconds() / 3600.0)
-    best_hour = max(block, key=lambda hour: hour["score"] or 0.0)
-    return {
-        "start_local": local_iso(start, tz),
-        "end_local": local_iso(end + timedelta(hours=step), tz),
-        "label": f"{first['label']} - {local_label(end + timedelta(hours=step), tz)}",
-        "mean_score": round(mean, 1),
-        "rating": best_hour["rating"],
-        "samples": block_size,
-        "span_hours": round((end - start).total_seconds() / 3600.0 + step, 1),
-    }
-
-
-def _summarise(hours: list[dict[str, Any]], tz: ZoneInfo, units: UnitSystem) -> dict[str, Any]:
-    by_day: dict[str, list[dict[str, Any]]] = {}
-    for hour in hours:
-        moment = parse_when(hour["time"])
-        if moment is None:
-            continue
-        by_day.setdefault(local_date(moment, tz), []).append(hour)
-
-    days: list[dict[str, Any]] = []
-    for date, items in sorted(by_day.items()):
-        heights = [h["_height_m"] for h in items if h.get("_height_m") is not None]
-        swell_dirs = [
-            h["swell"]["direction_deg"] for h in items if h["swell"]["direction_deg"] is not None
-        ] or [h["wave"]["direction_deg"] for h in items if h["wave"]["direction_deg"] is not None]
-        winds = [h["wind"]["speed"] for h in items if h["wind"]["speed"] is not None]
-        relations = [h["wind"]["relation"] for h in items if h["wind"]["relation"]]
-        best = max(items, key=lambda h: h["score"] if h["score"] is not None else -1)
-        moment = parse_when(best["time"])
-        assert moment is not None
-        days.append(
-            {
-                "date": date,
-                "day": day_name(moment, tz),
-                "wave_height_min": convert_height(min(heights), units) if heights else None,
-                "wave_height_max": convert_height(max(heights), units) if heights else None,
-                "dominant_swell": dominant_direction(swell_dirs),
-                "wind_speed_max": round(max(winds), 1) if winds else None,
-                "dominant_wind": Counter(relations).most_common(1)[0][0] if relations else None,
-                "best_time_local": best["label"],
-                "best_score": best["score"],
-                "best_rating": best["rating"],
-            }
-        )
-
-    return {
-        "best_window": _best_window(hours, tz),
-        "days": days,
-    }
 
 
 # -- tools -----------------------------------------------------------------
@@ -874,20 +549,16 @@ async def surf_forecast(
         latitude, longitude, chosen_source, start_dt, end_dt, refresh=refresh
     )
 
-    sampled = _sample(snapshot.hours, start_dt, end_dt, interval_hours)
+    sampled = sample_hours(snapshot.hours, start_dt, end_dt, interval_hours)
     if not sampled:
         raise ToolError(
             "No forecast hours matched the requested window and interval; "
             "try interval_hours=1 or a wider window."
         )
 
-    preferred = _preferred_source(chosen_source)
-    rows = [
-        _build_surf_hour(moment, raw, units=chosen_units, tz=tz, preferred=preferred, spot=resolved)
-        for moment, raw in sampled
-    ]
-    summary = _summarise(rows, tz, chosen_units)
-    models = _source_names(snapshot.hours)
+    rows = [build_surf_hour(hour, units=chosen_units, tz=tz, spot=resolved) for _, hour in sampled]
+    summary = summarise(rows, tz, chosen_units)
+    models = snapshot.models
 
     return {
         "spot": _spot_block(name, latitude, longitude, resolved),
@@ -902,12 +573,12 @@ async def surf_forecast(
         "timezone": str(tz),
         "units": _units_block(chosen_units),
         "source": chosen_source,
-        "primary_model": preferred if preferred in models else "model_mean",
+        "primary_model": snapshot.primary_model or "model_mean",
         "models": models,
         "data": _snapshot_block(snapshot, tz, requests_used=requests_used, stale=stale),
         "quota": _quota_info(),
         "summary": summary,
-        "hours": _strip_private(rows),
+        "hours": strip_private(rows),
     }
 
 
@@ -959,38 +630,32 @@ async def tide_extremes(
     start_dt, end_dt = _window(start, end, hours, tz)
 
     lat, lng = _resolve_coords(lat, lng)
+    provider = get_provider()
+    _require_capability(provider, Capability.TIDE_EXTREMES, "tide extremes")
 
-    data = await get_client().get(
-        "/tide/extremes/point",
-        {
-            "lat": lat,
-            "lng": lng,
-            "start": api_timestamp(start_dt),
-            "end": api_timestamp(end_dt),
-            "datum": datum,
-        },
+    tide = await provider.fetch_tide_extremes(
+        TideQuery(lat=lat, lng=lng, start=start_dt, end=end_dt, datum=datum)
     )
 
     extremes = []
-    for entry in data.get("data") or []:
-        moment = parse_when(entry.get("time"))
-        if moment is None or moment < start_dt or moment > end_dt:
+    for entry in tide.extremes:
+        if entry.time < start_dt or entry.time > end_dt:
             continue
         extremes.append(
             {
-                "time": moment.isoformat(),
-                "time_local": local_iso(moment, tz),
-                "label": local_label(moment, tz),
-                "type": entry.get("type"),
-                "height": convert_height(_num(entry.get("height")), chosen_units),
+                "time": entry.time.isoformat(),
+                "time_local": local_iso(entry.time, tz),
+                "label": local_label(entry.time, tz),
+                "type": entry.type,
+                "height": convert_height(entry.height_m, chosen_units),
             }
         )
 
-    station = _station_block(data)
+    station = tide.station.to_dict() if tide.station is not None else None
 
     result: dict[str, Any] = {
         "extremes": extremes,
-        "basis": "api",
+        "basis": tide.basis,
         "window": {"start_local": local_iso(start_dt, tz), "end_local": local_iso(end_dt, tz)},
         "datum": datum,
         "units": _units_block(chosen_units),
@@ -1060,24 +725,17 @@ async def tide_sea_level(
     start_dt, end_dt = _window(start, end, hours, tz)
 
     lat, lng = _resolve_coords(lat, lng)
+    provider = get_provider()
+    _require_capability(provider, Capability.SEA_LEVEL, "sea level")
 
-    data = await get_client().get(
-        "/tide/extremes/sea-level/point",
-        {
-            "lat": lat,
-            "lng": lng,
-            "start": api_timestamp(start_dt),
-            "end": api_timestamp(end_dt),
-            "datum": datum,
-        },
+    series = await provider.fetch_sea_level(
+        TideQuery(lat=lat, lng=lng, start=start_dt, end=end_dt, datum=datum)
     )
 
     levels: list[tuple[datetime, float]] = []
-    for entry in data.get("data") or []:
-        moment = parse_when(entry.get("time"))
-        level = _level_from_entry(entry)
-        if moment is not None and level is not None:
-            levels.append((moment, level))
+    for point in series.points:
+        if point.height_m is not None:
+            levels.append((point.time, point.height_m))
 
     rows: list[dict[str, Any]] = []
     previous: float | None = None
@@ -1103,12 +761,12 @@ async def tide_sea_level(
 
     result: dict[str, Any] = {
         "sea_level": rows,
-        "basis": "api",
+        "basis": series.basis,
         "window": {"start_local": local_iso(start_dt, tz), "end_local": local_iso(end_dt, tz)},
         "datum": datum,
         "units": _units_block(chosen_units),
         "timezone": str(tz),
-        "station": _station_block(data),
+        "station": series.station.to_dict() if series.station is not None else None,
         "quota": _quota_info(),
     }
     if not rows:
@@ -1153,17 +811,13 @@ async def astronomy(
     end_dt = start_dt + timedelta(days=max(1, days))
 
     lat, lng = _resolve_coords(lat, lng)
+    provider = get_provider()
+    _require_capability(provider, Capability.ASTRONOMY, "astronomy")
 
-    data = await get_client().get(
-        "/astronomy/point",
-        {"lat": lat, "lng": lng, "start": api_timestamp(start_dt), "end": api_timestamp(end_dt)},
+    days = await provider.fetch_astronomy(
+        AstronomyQuery(lat=lat, lng=lng, start=start_dt, end=end_dt, timezone=str(tz))
     )
-
-    rows = []
-    for entry in data.get("data") or []:
-        day = _astronomy_day(entry, tz)
-        if day:
-            rows.append(day)
+    rows = [astronomy_day_dict(day, tz) for day in days]
 
     return {
         "days": rows,
@@ -1248,44 +902,34 @@ async def fetch_point_data(
             "(and returns at most 10 days per request)."
         )
     requested = params or []
+    provider = get_provider()
+    _require_capability(provider, Capability.RAW_POINT, "raw point data")
+
+    raw_data = await provider.fetch_raw_point(
+        RawPointQuery(
+            lat=lat,
+            lng=lng,
+            endpoint=endpoint,
+            params=requested,
+            start=start_dt,
+            end=end_dt,
+            model=chosen_source,
+        )
+    )
 
     if endpoint == "elevation":
-        data = await get_client().get("/elevation/point", {"lat": lat, "lng": lng})
-        payload = data.get("data") if isinstance(data.get("data"), dict) else {}
-        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
         return {
             "endpoint": "elevation",
             "elevation": {
-                "meters": _num(payload.get("elevation")),
+                "meters": raw_data.elevation_m,
                 "note": "Negative values are below sea level (depth).",
-                "dataset": (meta.get("elevation") or {}).get("source")
-                if isinstance(meta.get("elevation"), dict)
-                else None,
-                "distance_km": meta.get("distance"),
+                "dataset": raw_data.elevation_dataset,
+                "distance_km": raw_data.elevation_distance_km,
             },
             "quota": _quota_info(),
         }
 
-    path = {
-        "weather": "/weather/point",
-        "bio": "/bio/point",
-        "solar": "/solar/point",
-        "historical": "/historical/point",
-    }[endpoint]
-
-    data = await get_client().get(
-        path,
-        {
-            "lat": lat,
-            "lng": lng,
-            "params": requested,
-            "start": api_timestamp(start_dt),
-            "end": api_timestamp(end_dt),
-            "source": _api_source(chosen_source or ""),
-        },
-    )
-
-    raw_hours = data.get("hours") or []
+    raw_hours = raw_data.hours
     sampled = _sample(raw_hours, start_dt, end_dt, interval_hours)
     rows = []
     for moment, entry in sampled:
@@ -1344,27 +988,26 @@ async def find_tide_stations(
         A dict with `stations` (name, coordinates, distance, source) and `quota`.
     """
     lat, lng = _resolve_coords(lat, lng)
+    provider = get_provider()
+    _require_capability(provider, Capability.TIDE_STATIONS, "tide stations")
 
     box = bounding_box(lat, lng, radius_km)
-    data = await get_client().get("/tide/stations/area", {"box": box}, use_cache=True)
-
     stations = []
-    for entry in data.get("data") or []:
-        try:
-            station_lat = float(entry["lat"])
-            station_lng = float(entry["lng"])
-        except (KeyError, TypeError, ValueError):
+    for entry in await provider.list_tide_stations(box):
+        station_lat = entry.lat
+        station_lng = entry.lng
+        if station_lat is None or station_lng is None:
             continue
         distance = haversine_km(lat, lng, station_lat, station_lng)
         if distance > radius_km:
             continue
         stations.append(
             {
-                "name": entry.get("name"),
+                "name": entry.name,
                 "lat": station_lat,
                 "lng": station_lng,
                 "distance_km": round(distance, 1),
-                "source": entry.get("source"),
+                "source": entry.source,
             }
         )
     stations.sort(key=lambda item: item["distance_km"])
@@ -1404,11 +1047,10 @@ async def get_elevation(
     """
     lat, lng = _resolve_coords(lat, lng)
     chosen_units = unit_system(units or get_default_units())
-    data = await get_client().get("/elevation/point", {"lat": lat, "lng": lng})
-    payload = data.get("data") if isinstance(data.get("data"), dict) else {}
-    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-    elevation_m = _num(payload.get("elevation"))
-    elevation_meta = meta.get("elevation") if isinstance(meta.get("elevation"), dict) else {}
+    provider = get_provider()
+    _require_capability(provider, Capability.ELEVATION, "elevation")
+    elevation = await provider.fetch_elevation(lat, lng)
+    elevation_m = elevation.meters
 
     return {
         "elevation": {
@@ -1419,8 +1061,8 @@ async def get_elevation(
             if (elevation_m or 0) < 0
             else "height above sea level",
         },
-        "dataset": elevation_meta.get("source"),
-        "distance_km": meta.get("distance"),
+        "dataset": elevation.dataset,
+        "distance_km": elevation.distance_km,
         "quota": _quota_info(),
     }
 
@@ -1798,18 +1440,19 @@ async def describe_spot(
         proposal["facing_degrees"] = orientation.facing_degrees
         proposal["offshore_wind_from"] = orientation.offshore_wind_from
 
-    elevation = None
+    elevation_block = None
     if include_elevation:
-        if get_client().quota_exhausted:
-            notes.append("Stormglass quota is exhausted; skipped elevation.")
+        provider = get_provider()
+        _require_capability(provider, Capability.ELEVATION, "elevation")
+        if provider.quota_exhausted:
+            notes.append(f"{provider.display_name} quota is exhausted; skipped elevation.")
         else:
-            data = await get_client().get("/elevation/point", {"lat": lat, "lng": lng})
-            payload = data.get("data") if isinstance(data.get("data"), dict) else {}
-            elevation_m = _num(payload.get("elevation"))
+            fetched = await provider.fetch_elevation(lat, lng)
+            elevation_m = fetched.meters
             if elevation_m is None:
-                notes.append("Stormglass returned no elevation for that point.")
+                notes.append(f"{provider.display_name} returned no elevation for that point.")
             else:
-                elevation = {
+                elevation_block = {
                     "value": convert_height(elevation_m, chosen_units),
                     "unit": chosen_units.height,
                     "meters": elevation_m,
@@ -1817,14 +1460,14 @@ async def describe_spot(
                         "depth below sea level" if elevation_m < 0 else "height above sea level"
                     ),
                 }
-                sources.append("stormglass:elevation")
+                sources.append(f"{provider.name}:elevation")
 
     return {
         "lat": lat,
         "lng": lng,
         "nearby": place.to_dict() if place is not None else None,
         "orientation": orientation.to_dict() if orientation is not None else None,
-        "elevation": elevation,
+        "elevation": elevation_block,
         "proposal": proposal,
         "sources": sorted(set(sources)),
         "notes": notes,
@@ -1847,80 +1490,10 @@ async def check_api_key() -> dict[str, Any]:
     Returns:
         A dict with `ok`, `quota` (daily/used/remaining) and a short `message`.
     """
-    data = await get_client().get("/tide/stations/area", {"box": "1,1:0,0"}, use_cache=False)
-    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    result = await get_provider().check()
     return {
-        "ok": True,
+        "ok": result.ok,
         "quota": _quota_info(),
-        "cost": meta.get("cost"),
-        "message": "API key works.",
-    }
-
-
-# -- small formatting helpers ---------------------------------------------
-
-
-def _station_block(data: dict[str, Any]) -> dict[str, Any] | None:
-    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-    station = meta.get("station") if isinstance(meta.get("station"), dict) else None
-    if not station:
-        return None
-    block = {
-        "name": station.get("name"),
-        "distance_km": station.get("distance"),
-        "lat": station.get("lat"),
-        "lng": station.get("lng"),
-        "source": station.get("source"),
-    }
-    return {key: value for key, value in block.items() if value is not None}
-
-
-def _level_from_entry(entry: dict[str, Any]) -> float | None:
-    direct = _num(entry.get("sg"))
-    if direct is not None:
-        return direct
-    numbers = [_num(value) for key, value in entry.items() if key != "time"]
-    values = [value for value in numbers if value is not None]
-    return sum(values) / len(values) if values else None
-
-
-def _astronomy_day(entry: dict[str, Any], tz: ZoneInfo) -> dict[str, Any] | None:
-    moment = parse_when(entry.get("time"))
-    if moment is None:
-        return None
-
-    def localize(key: str) -> str | None:
-        value = entry.get(key)
-        parsed = parse_when(value) if isinstance(value, str) else None
-        return local_iso(parsed, tz) if parsed else None
-
-    sunrise = parse_when(entry.get("sunrise")) if isinstance(entry.get("sunrise"), str) else None
-    sunset = parse_when(entry.get("sunset")) if isinstance(entry.get("sunset"), str) else None
-    daylight = None
-    if sunrise and sunset:
-        daylight = round((sunset - sunrise).total_seconds() / 3600.0, 1)
-
-    moon_phase = entry.get("moonPhase") if isinstance(entry.get("moonPhase"), dict) else {}
-    phase_current = moon_phase.get("current") if isinstance(moon_phase.get("current"), dict) else {}
-    phase_closest = moon_phase.get("closest") if isinstance(moon_phase.get("closest"), dict) else {}
-
-    return {
-        "date": local_date(moment, tz),
-        "day": day_name(moment, tz),
-        "sunrise": localize("sunrise"),
-        "sunset": localize("sunset"),
-        "civil_dawn": localize("civilDawn"),
-        "civil_dusk": localize("civilDusk"),
-        "nautical_dawn": localize("nauticalDawn"),
-        "nautical_dusk": localize("nauticalDusk"),
-        "astronomical_dawn": localize("astronomicalDawn"),
-        "astronomical_dusk": localize("astronomicalDusk"),
-        "daylight_hours": daylight,
-        "moonrise": localize("moonrise"),
-        "moonset": localize("moonset"),
-        "moon_illumination": _num(entry.get("moonFraction")),
-        "moon_phase": {
-            "current": phase_current.get("text"),
-            "closest": phase_closest.get("text"),
-        },
+        "cost": result.cost,
+        "message": result.message,
     }

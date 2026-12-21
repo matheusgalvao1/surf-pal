@@ -1,10 +1,19 @@
 # Quota
 
-Stormglass's free tier allows **10 requests per day**, counted since 00:00 UTC.
-That is plenty for a daily surf check because of how the API prices requests and
-how this server spends them.
+Costs depend on the configured provider (`SURF_PAL_PROVIDER`).
 
-## What the API charges
+| Provider | Free tier | Forecast fetch cost | Horizon |
+| --- | --- | --- | --- |
+| Stormglass (default) | **10 requests/day**, key required, non-commercial | 1 request | 15 days (360 h) |
+| Open-Meteo | **10,000 calls/day** (300k/month), keyless, non-commercial | 2 calls (marine + weather) | 7 days (168 h) |
+
+Both cache snapshots on disk, so follow-up questions about the same break are
+free. The rest of the Stormglass numbers below explain why 10/day goes a long way;
+Open-Meteo swaps the quota math for a much larger call budget and a shorter horizon.
+
+## Stormglass costs
+
+Stormglass's free tier allows **10 requests per day**, counted since 00:00 UTC.
 
 | Fact | Value |
 | --- | --- |
@@ -18,20 +27,30 @@ how this server spends them.
 
 Because the price does not depend on the window, fetching **wide** is free.
 
+### Open-Meteo costs
+
+Open-Meteo is keyless and returns its marine and weather data from two endpoints,
+so each `surf_forecast` fetch counts as **2 calls** against the 10,000/day free
+limit. `tide_extremes`, `tide_sea_level`, `astronomy` and `get_elevation` cost one
+call each. `find_tide_stations` and `fetch_point_data` are Stormglass-only and
+return a clear unsupported error. Open-Meteo does not return a daily quota block
+(`quota: null`); `check_api_key` is a free reachability check.
+
 ## How the server spends it
 
 1. `surf_forecast` fetches **240 hours** of all 17 surf parameters from **every
-   model**, for one credit, even if you asked about one morning.
-2. The raw response is stored on disk (`~/.cache/surf-pal`) as a snapshot per
-   spot and source.
+   model**, for one credit, even if you asked about one morning. With Open-Meteo it
+   fetches the provider's 168-hour horizon using two calls.
+2. The normalised response is stored on disk (`~/.cache/surf-pal`) as a snapshot per
+   spot, provider and source.
 3. Every later call about that spot - another day, another window, hourly instead
-   of 3-hourly - slices the snapshot locally: **0 credits**, milliseconds.
+   of 3-hourly - slices the snapshot locally: **0 calls**, milliseconds.
 4. Snapshots are reused for **3 hours** (`SURF_PAL_SNAPSHOT_TTL`), then refreshed
    on the next call. Snapshots are pruned after 7 days.
-5. If the quota is exhausted or the API fails, a snapshot up to **48 hours** old is
-   served with `data.stale: true` and a note, instead of an error.
-6. If the quota is exhausted and no snapshot covers the window, the tool returns a
-   clear error without making a request.
+5. If the API fails (or Stormglass's quota is exhausted), a snapshot up to **48
+   hours** old is served with `data.stale: true` and a note, instead of an error.
+6. If the quota is exhausted (Stormglass) and no snapshot covers the window, the
+   tool returns a clear error without making a request.
 
 Every forecast reply states its own cost:
 
@@ -40,7 +59,8 @@ Every forecast reply states its own cost:
          "requests_used": 1, "horizon_hours": 240}
 ```
 
-`requests_used` is `0` when nothing was fetched.
+`requests_used` is `0` when nothing was fetched, `1` for a Stormglass fetch, and
+`2` for an Open-Meteo forecast fetch.
 
 ## When a call costs a request
 
@@ -53,30 +73,32 @@ these are true:
 3. it was fetched less than 3 hours ago (`SURF_PAL_SNAPSHOT_TTL`),
 4. `refresh` is not set.
 
-Otherwise the call spends one credit. The 3 hours are measured from the **fetch**,
-not from your last question, so asking every hour does not postpone the refresh.
+Otherwise the call fetches: 1 Stormglass credit, or 2 Open-Meteo calls. The 3 hours
+are measured from the **fetch**, not from your last question, so asking every hour
+does not postpone the refresh.
 
-| You ask | Cost |
+| You ask | Cost (Stormglass / Open-Meteo) |
 | --- | --- |
-| Another hour, day or interval inside the stored 240 h | 0 |
-| The same spot after a 4-hour gap | 1 |
-| A window past the snapshot's end (e.g. day 11) | 1 |
-| The same place with a different `source` | 1 |
-| A coordinate ~15 m away | 1 - it is a different file |
-| `refresh=true` | 1 |
+| Another hour, day or interval inside the stored horizon | 0 / 0 |
+| The same spot after a 4-hour gap | 1 / 2 |
+| A window past the snapshot's end (e.g. day 11) | 1 / 2 |
+| The same place with a different `source` | 1 / 2 |
+| A coordinate ~15 m away | 1 / 2 - it is a different file |
+| `refresh=true` | 1 / 2 |
 
 Everything else calls its own endpoint and is **not** served from the snapshot:
 `tide_extremes`, `tide_sea_level`, `astronomy`, `get_elevation` and
 `fetch_point_data` cost one request per call, however recent the spot's forecast
-is. Identical repeats within 15 minutes are absorbed by the in-memory cache
-(`SURF_PAL_CACHE_TTL`).
+is (Stormglass; Open-Meteo supports the first four at one call each and rejects
+`fetch_point_data`). Identical repeats within 15 minutes are absorbed by the
+in-memory cache (`SURF_PAL_CACHE_TTL`).
 
 `refresh=true` cannot override an exhausted quota: with no credit left it falls
 back to a snapshot up to 48 hours old (`data.stale: true`) or returns the quota
 error. The 00:00 UTC quota reset and the 3-hour snapshot TTL are independent - a
 new quota day does not make old data fresh.
 
-## Budget arithmetic
+## Budget arithmetic (Stormglass)
 
 | Habit | Requests/day |
 | --- | --- |
@@ -88,26 +110,30 @@ new quota day does not make old data fresh.
 | Ten different spots | 10 (no room for anything else) |
 
 Each new break is a new snapshot, so it costs a request. Asking about the same
-break again is free.
+break again is free. With Open-Meteo the same habits fit comfortably inside
+10,000 calls/day.
 
 ## Sensible defaults
 
-* Leave `source` as `all`: same one credit, plus model spread and confidence.
+* Leave `source` as `all`: Stormglass returns every model with spread and
+  confidence for one credit; Open-Meteo uses `best_match`.
 * Ask for `interval_hours=1` only for the day you care about; use 3-6 for a
   multi-day view so the reply stays small.
 * Leave `refresh` off unless you know the models have updated and you want the
   newest run.
-* `find_tide_stations` and `check_api_key` are free; use them to sanity-check.
-* The quota day starts at 00:00 UTC - 21:00 in UTC-3. A late-evening check counts
-  against the next day's budget.
+* `find_tide_stations` and `check_api_key` are free on Stormglass; `check_api_key`
+  is also free on Open-Meteo.
+* The Stormglass quota day starts at 00:00 UTC - 21:00 in UTC-3. A late-evening
+  check counts against the next day's budget.
 
 ## Errors
 
 | Response | Meaning |
 | --- | --- |
-| `402` | Daily quota exceeded; the server reports `used/limit` and suggests waiting for 00:00 UTC. |
-| `403` | Invalid key. Run `check_api_key`. |
+| `402` | Stormglass daily quota exceeded; the server reports `used/limit` and suggests waiting for 00:00 UTC. |
+| `403` | Invalid Stormglass key. Run `check_api_key`. |
 | `422` | The API rejected a parameter or coordinate; the detail is passed through. |
+| `429` | Open-Meteo rate limit; wait and retry. |
 | `5xx` / timeout | One retry, then a stale snapshot if one exists, then an error. |
 
 Requests that fail are not cached, so a failure does not silently poison later

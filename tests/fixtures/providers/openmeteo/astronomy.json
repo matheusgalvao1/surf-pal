@@ -1,0 +1,9 @@
+{
+  "timezone": "America/Sao_Paulo",
+  "utc_offset_seconds": -10800,
+  "daily": {
+    "time": [1796698800],
+    "sunrise": [1796716800],
+    "sunset": [1796765400]
+  }
+}

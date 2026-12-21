@@ -13,6 +13,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import surf_pal.server as server
 from surf_pal.client import StormglassClient
 from surf_pal.osm import OsmClient
+from surf_pal.providers.stormglass import StormglassProvider
 
 BASE = "/v2"
 
@@ -79,7 +80,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
                     },
                 },
             )
-        if path.endswith("/tide/extremes/sea-level/point"):
+        if path.endswith("/tide/sea-level/point"):
             return httpx.Response(
                 200,
                 json={
@@ -138,7 +139,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
         return httpx.Response(404, json={"errors": {"key": f"unexpected path {path}"}})
 
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
     return requests
 
 
@@ -269,7 +270,7 @@ async def test_multi_model_spread_and_confidence(monkeypatch: pytest.MonkeyPatch
         )
 
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     result = await server.mcp.call_tool("surf_forecast", SURF_CALL)
     payload = result.structured_content
@@ -346,7 +347,7 @@ async def test_scoring_prefers_swell_period(monkeypatch: pytest.MonkeyPatch) -> 
         )
 
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     result = await server.mcp.call_tool(
         "surf_forecast",
@@ -385,7 +386,7 @@ async def test_quota_exhaustion_serves_stale_snapshot(
 
     # Pretend the snapshot is old and today's quota is gone.
     monkeypatch.setattr(server, "SNAPSHOT_TTL_HOURS", 0.0)
-    server.get_client().quota = {"dailyQuota": 10, "requestCount": 10}
+    server.get_provider().client.quota = {"dailyQuota": 10, "requestCount": 10}
 
     second = await server.mcp.call_tool("surf_forecast", SURF_CALL)
     payload = second.structured_content
@@ -404,7 +405,7 @@ async def test_quota_exhausted_without_snapshot_is_a_clear_error(
 
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(handler))
     client.quota = {"dailyQuota": 10, "requestCount": 10}
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     with pytest.raises(ToolError, match="quota is exhausted"):
         await server.mcp.call_tool("surf_forecast", SURF_CALL)
@@ -443,7 +444,7 @@ async def test_naive_times_are_read_in_the_requested_timezone(
         return httpx.Response(200, json=_weather_payload())
 
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     result = await server.mcp.call_tool(
         "surf_forecast",
@@ -800,7 +801,7 @@ async def test_describe_spot_can_fetch_depth(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(server, "_osm", _osm_client(osm_handler))
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(stormglass_handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     result = await server.mcp.call_tool(
         "describe_spot", {"lat": -27.17, "lng": -48.50, "include_elevation": True}
@@ -840,7 +841,7 @@ async def test_quota_error_is_surfaced(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     client = StormglassClient(api_key="test-key", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     with pytest.raises(ToolError, match="quota exhausted"):
         await server.mcp.call_tool("surf_forecast", SURF_CALL)
@@ -851,7 +852,7 @@ async def test_bad_api_key_is_surfaced(monkeypatch: pytest.MonkeyPatch) -> None:
         return httpx.Response(403, json={"errors": {"key": "API Key is invalid"}})
 
     client = StormglassClient(api_key="wrong", transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(server, "_client", client)
+    monkeypatch.setattr(server, "_provider", StormglassProvider(client))
 
     with pytest.raises(ToolError, match="rejected the API key"):
         await server.mcp.call_tool("surf_forecast", SURF_CALL)
@@ -859,7 +860,7 @@ async def test_bad_api_key_is_surfaced(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_missing_api_key_is_surfaced(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("STORMGLASS_API_KEY", raising=False)
-    monkeypatch.setattr(server, "_client", StormglassClient(api_key=""))
+    monkeypatch.setattr(server, "_provider", StormglassProvider(StormglassClient(api_key="")))
 
     with pytest.raises(ToolError, match="STORMGLASS_API_KEY is not set"):
         await server.mcp.call_tool("surf_forecast", SURF_CALL)
@@ -902,6 +903,10 @@ async def test_tide_sea_level_tracks_trend(api: list[httpx.Request]) -> None:
     assert payload is not None
     trends = [row["trend"] for row in payload["sea_level"]]
     assert trends == [None, "rising", "falling"]
+    # Regression: Stormglass serves sea level at /tide/sea-level/point, not the
+    # tide-extremes path.
+    assert any(request.url.path.endswith("/v2/tide/sea-level/point") for request in api)
+    assert all("/extremes/sea-level" not in request.url.path for request in api)
 
 
 async def test_astronomy_localises_daylight(api: list[httpx.Request]) -> None:

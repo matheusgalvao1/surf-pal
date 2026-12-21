@@ -1,8 +1,9 @@
 # Tools
 
-Thirteen tools, all over MCP. Cost is in Stormglass requests; identical responses are
-also cached in memory, and `surf_forecast` reads an on-disk snapshot when one
-covers the window (see [quota.md](quota.md)).
+Thirteen tools, all over MCP. Cost is in forecast-provider requests (Stormglass by
+default; set `SURF_PAL_PROVIDER=openmeteo` for keyless Open-Meteo); identical
+responses are also cached in memory, and `surf_forecast` reads an on-disk snapshot
+when one covers the window (see [quota.md](quota.md)).
 
 ## Conventions
 
@@ -13,7 +14,9 @@ covers the window (see [quota.md](quota.md)).
   `timezone`.
 * **Units** follow the `units` argument: `metric` (m, m/s, °C), `imperial` (ft,
   mph, °F) or `surf` (ft, kn, °C). Each reply states its units.
-* **Quota** appears as `quota: {daily, used, remaining}` from Stormglass's `meta`.
+* **Quota** appears as `quota: {daily, used, remaining}` from Stormglass's `meta`,
+  or `quota: null` when that provider does not report a daily quota (Open-Meteo)
+  or the call answered from cache.
 * **Location is optional.** Omit `spot` and `lat`/`lng` and the server uses
   `SURF_PAL_DEFAULT_SPOT`; if that isn't configured, it asks for coordinates.
 
@@ -27,7 +30,8 @@ surf_forecast(spot?, lat?, lng?, start?, end?, hours=120, interval_hours=3,
 ```
 
 The main tool. Give a saved `spot` (preferred) or `lat`/`lng`. Costs nothing when a
-snapshot less than 3 hours old covers the window, otherwise one request; see
+snapshot less than 3 hours old covers the window, otherwise a fetch (1 Stormglass
+request or 2 Open-Meteo calls); see
 [quota.md](quota.md#when-a-call-costs-a-request) for the exact rule.
 
 | Parameter | Notes |
@@ -35,9 +39,9 @@ snapshot less than 3 hours old covers the window, otherwise one request; see
 | `spot` | Name or alias from `list_spots`. Mutually exclusive with `lat`/`lng`. |
 | `lat`, `lng` | Decimal degrees. |
 | `start`, `end` | ISO-8601, `now`, `today`, `tomorrow`, or `+36h`. Default: now. |
-| `hours` | Window length when `end` is omitted. Default 120, max 360 (15 days). |
+| `hours` | Window length when `end` is omitted. Default 120, max 360 (15 days) on Stormglass or 168 (7 days) on Open-Meteo. |
 | `interval_hours` | Sampling step for returned rows. Default 3, use 1 for a session. |
-| `source` | `all` (default, every model plus spread), `sg`, or `sg,ecmwf`. |
+| `source` | Model selection. Stormglass: `all` (default, every model plus spread), `sg`, or `sg,ecmwf`. Open-Meteo: `all` (`best_match`) or one marine model id such as `ecmwf_wam`. |
 | `refresh` | Force a new request even when a recent snapshot exists. Still limited by quota. Default false. |
 | `units`, `timezone` | Per-call overrides. |
 
@@ -92,10 +96,12 @@ Returns:
 }
 ```
 
-`data.requests_used` is the honest cost of the call: `1` when it fetched,
-`0` when it answered from a snapshot. `data.stale` marks a snapshot reused after
-the API failed or the quota ran out. See [scoring.md](scoring.md) for `score`,
-`rating`, `confidence`, `model_spread` and `factors`.
+`data.requests_used` is the honest cost of the call: `1` for a Stormglass fetch,
+`2` for an Open-Meteo fetch, `0` when it answered from a snapshot. `data.stale`
+marks a snapshot reused after the API failed or the quota ran out. On Open-Meteo
+`models` is a single entry and `model_spread`/`confidence` are absent. See
+[scoring.md](scoring.md) for `score`, `rating`, `confidence`, `model_spread` and
+`factors`.
 
 ---
 
@@ -105,14 +111,17 @@ the API failed or the quota ran out. See [scoring.md](scoring.md) for `score`,
 tide_extremes(lat, lng, start?, end?, hours=48, datum="MSL", units?, timezone?)
 ```
 
-High and low tides from the nearest station. Always one request: tide is
-astronomical and comes from a separate endpoint, not from the weather models.
+High and low tides. On Stormglass they come from the nearest station and always cost
+one request (`basis: "api"`). On Open-Meteo they are derived from modelled
+`sea_level_height_msl` (`basis: "derived"`, `station: null`) and are approximate
+near coasts.
 
 Returns `extremes` (`time`, `time_local`, `label`, `type` of `high`/`low`,
-`height`), `station` (`name`, `distance_km`, …), `datum`, `units`, plus a
-`caveat` when the station is more than 40 km away. `basis` is `"api"`.
+`height`), `station` (`name`, `distance_km`, …, or `null`), `datum`, `units`, plus
+a `caveat` when the station is more than 40 km away.
 
-Tip: `datum` accepts `LAT`, `MLLW`, `MLW`, `MSL`, `MHW`, `MHHW`, `HAT`.
+Tip: `datum` accepts `LAT`, `MLLW`, `MLW`, `MSL`, `MHW`, `MHHW`, `HAT` on
+Stormglass; Open-Meteo supports `MSL` only.
 
 ---
 
@@ -123,9 +132,10 @@ tide_sea_level(lat, lng, start?, end?, hours=24, datum="MSL",
                interval_hours=1, units?, timezone?)
 ```
 
-Hourly sea level from the tide station. Returns `sea_level` rows with `height` and
-`trend` (`rising`/`falling`/`steady` versus the previous returned row), plus
-`station`, `datum`, `units`. One request.
+Hourly sea level. Returns `sea_level` rows with `height` and `trend`
+(`rising`/`falling`/`steady` versus the previous returned row), plus `station`
+(`null` on Open-Meteo), `datum`, `units`, `basis`. One request. Open-Meteo uses
+modelled sea level referenced to `MSL`, so that is the only supported datum.
 
 ---
 
@@ -137,6 +147,8 @@ astronomy(lat, lng, start?, days=3, timezone?)
 
 Sunrise, sunset, civil/nautical/astronomical dawn and dusk, daylight hours, and
 moonrise/moonset/illumination/phase per day. One request. `days` is 1-14.
+Open-Meteo supplies sunrise/sunset only; the dawn fields and moon fields are
+`null` there.
 
 ---
 
@@ -148,7 +160,8 @@ fetch_point_data(lat, lng, endpoint="weather", params?, start?, end?,
 ```
 
 Raw Stormglass values for parameters the surf tools don't cover - currents,
-visibility, salinity, chlorophyll, UV, historical reanalysis.
+visibility, salinity, chlorophyll, UV, historical reanalysis. **Stormglass only**:
+Open-Meteo returns a readable unsupported error.
 
 * `endpoint`: `weather`, `bio`, `solar`, `historical` or `elevation`.
 * `params`: list of Stormglass parameter names, required except for `elevation`.
@@ -168,7 +181,8 @@ find_tide_stations(lat, lng, radius_km=150, limit=10)
 ```
 
 Tide stations within a radius, closest first, with `distance_km`. Useful to judge
-how much to trust `tide_extremes`. No quota cost.
+how much to trust `tide_extremes`. No quota cost. **Stormglass only**: Open-Meteo
+returns a readable unsupported error (there are no station-based tides).
 
 ---
 
@@ -179,7 +193,8 @@ get_elevation(lat, lng, units?)
 ```
 
 Seabed or land elevation at the coordinate (`negative` means depth). Handy for
-reef and sandbank breaks. One request.
+reef and sandbank breaks. One request. Stormglass reports GEBCO bathymetry;
+Open-Meteo reports Copernicus DEM GLO-90 terrain elevation.
 
 ---
 
@@ -221,7 +236,7 @@ the proposal even if OSM names the nearest feature differently. An inland point
 gets an explicit note about its distance from the coastline.
 
 Returns `nearby`, `orientation`, a `proposal` object ready to pass to `save_spot`,
-`elevation` when asked, `sources`, `notes` and `quota`. Costs no Stormglass quota
+`elevation` when asked, `sources`, `notes` and `quota`. Costs no forecast quota
 unless `include_elevation` is true (then 1 request).
 
 **OSM is not a required service.** Lookup needs no key, sends an identifying
@@ -300,5 +315,6 @@ reply explains that. No quota cost.
 check_api_key()
 ```
 
-Validates the key and reports `quota` and the endpoint `cost` (0). Run it after
+Validates the key and reports `quota` and the endpoint `cost` (0) on Stormglass;
+with Open-Meteo it performs a free keyless reachability check. Run it after
 configuring the server.

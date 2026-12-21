@@ -1,0 +1,11 @@
+{
+  "data": [
+    {"time": "2026-12-08T03:00:00+00:00", "height": 1.2, "type": "high"},
+    {"time": "2026-12-08T09:30:00+00:00", "height": 0.2, "type": "low"}
+  ],
+  "meta": {
+    "station": {"name": "test-harbour", "distance": 61.0, "source": "sg"},
+    "dailyQuota": 10,
+    "requestCount": 4
+  }
+}
