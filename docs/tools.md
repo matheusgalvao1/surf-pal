@@ -17,10 +17,12 @@ when one covers the window (see [quota.md](quota.md)).
 * **Quota** appears as `quota: {daily, used, remaining}` from Stormglass's `meta`,
   or `quota: null` when that provider does not report a daily quota (Open-Meteo)
   or the call answered from cache.
-* **Timezone** defaults to the resolved spot's IANA zone (offline lookup from its
-  coordinates), then `SURF_PAL_TIMEZONE`, then `UTC`. Relative words (`today`,
+* **Timezone** defaults to the resolved spot's IANA land zone (open-water points
+  fall back to `SURF_PAL_TIMEZONE`, then `UTC`). Relative words (`today`,
   `tomorrow`) and naive timestamps use that zone; an explicit `timezone` argument
-  still wins.
+  still wins. `+Nm`/`+Nh` offsets add in UTC, while `+Nd`/`+Nw` advance local
+  calendar days across DST. Naive local times in a DST gap or overlap require an
+  explicit UTC offset (or `Z`).
 * **Profiles** every tool accepts an optional internal `profile_id` (numeric
   string, 1-20 digits). When supplied, spots live under
   `<SURF_PAL_PROFILES_DIR>/<profile_id>/spots.json` and stay isolated from other

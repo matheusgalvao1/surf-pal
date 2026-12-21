@@ -156,11 +156,14 @@ user's spots and default break stay isolated:
   profiles never leak into it.
 * Invalid ids and path traversal attempts are rejected with a clear error.
 
-Timezones are inferred offline from the resolved spot or coordinate (IANA zone),
-so `America/Sao_Paulo` for Bombinhas and `Europe/Lisbon` for Lisbon. Relative
-windows such as `today`/`tomorrow` are read in that zone. If detection fails, the
-server falls back to `SURF_PAL_TIMEZONE` (default `UTC`). An explicit `timezone`
-argument always wins.
+Timezones are inferred offline from the resolved spot or coordinate using a
+land-only IANA lookup, so `America/Sao_Paulo` for Bombinhas and `Europe/Lisbon`
+for Lisbon. Open-water coordinates with no land zone fall back to
+`SURF_PAL_TIMEZONE` (default `UTC`) instead of synthetic ocean zones. Relative
+windows such as `today`/`tomorrow` are read in that zone. Minute/hour offsets add
+in UTC; day/week offsets and `today`/`tomorrow` use local calendar days across
+DST. Naive local timestamps in a DST gap or fall-back overlap require an explicit
+UTC offset (or `Z`). An explicit `timezone` argument always wins.
 
 ```sh
 cp spots.example.json spots.json

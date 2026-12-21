@@ -65,6 +65,7 @@ from .providers.base import (
 from .providers.registry import create_provider
 from .store import SNAPSHOT_MAX_STALE_HOURS, SNAPSHOT_TTL_HOURS, Snapshot, SnapshotStore
 from .timeutil import (
+    add_calendar_days,
     clamp_window,
     local_iso,
     local_label,
@@ -115,8 +116,9 @@ WhenArg = Annotated[
     Field(
         description=(
             "ISO-8601 time (2026-12-08T06:00), 'now', 'today', 'tomorrow', or an "
-            "offset like '+36h'. Naive times are read in the tool's `timezone`; add "
-            "a Z or offset for absolute time. Defaults to now."
+            "offset like '+36h' or '+3d'. Naive times are read in the tool's `timezone`; "
+            "add a Z or offset for absolute time. Minutes/hours add in UTC; days/weeks "
+            "use local calendar days. Defaults to now."
         )
     ),
 ]
@@ -851,7 +853,7 @@ async def astronomy(
     tz = _resolve_tz(timezone, lat, lng)
     start_dt = parse_when(start, default=now_utc(), tz=tz)
     assert start_dt is not None
-    end_dt = start_dt + timedelta(days=max(1, days))
+    end_dt = add_calendar_days(start_dt, max(1, days), tz)
     provider = get_provider()
     _require_capability(provider, Capability.ASTRONOMY, "astronomy")
 

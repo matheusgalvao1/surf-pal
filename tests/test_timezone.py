@@ -18,6 +18,8 @@ LISBON = {"lat": 38.72, "lng": -9.14}
 def test_timezone_for_coords_resolves_offline() -> None:
     assert timeutil.timezone_for_coords(-27.158, -48.492) == ZoneInfo("America/Sao_Paulo")
     assert timeutil.timezone_for_coords(38.72, -9.14) == ZoneInfo("Europe/Lisbon")
+    # Open water must not yield a synthetic Etc/GMT zone; it falls back to env.
+    assert timeutil.timezone_for_coords(38.5, -10.5) is None
 
 
 async def test_surf_forecast_infers_timezone_from_coordinates(
@@ -76,6 +78,26 @@ async def test_explicit_timezone_wins_over_spot(monkeypatch: pytest.MonkeyPatch)
     assert payload["timezone"] == "UTC"
     assert payload["window"]["start_local"] == "2026-12-08T00:00+00:00"
     assert payload["hours"][0]["time"] == "2026-12-08T00:00:00+00:00"
+
+
+async def test_offshore_coordinates_fall_back_to_env_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server, "_provider", FakeProvider())
+    monkeypatch.setenv("SURF_PAL_TIMEZONE", "Europe/Lisbon")
+    result = await server.mcp.call_tool(
+        "surf_forecast",
+        {
+            "lat": 38.5,
+            "lng": -10.5,
+            "start": "2026-12-08T00:00",
+            "hours": 1,
+            "interval_hours": 1,
+        },
+    )
+    payload = result.structured_content
+    assert payload is not None
+    assert payload["timezone"] == "Europe/Lisbon"
 
 
 async def test_fallback_to_env_timezone_when_coords_have_none(

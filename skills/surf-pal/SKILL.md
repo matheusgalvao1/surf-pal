@@ -117,9 +117,12 @@ question about the same break is free:
 
 - A place name can match a neighbourhood or a street. Prefer the beach candidate,
   and if both appear, show the user the difference instead of choosing silently.
-- "Today" and "tomorrow" are read in the resolved spot timezone (offline, from its
-  coordinates), falling back to the server's `SURF_PAL_TIMEZONE`. If the user is
-  elsewhere, pass `timezone` explicitly.
+- "Today" and "tomorrow" are read in the resolved spot timezone (offline land
+  lookup from its coordinates; open water falls back to `SURF_PAL_TIMEZONE`). If
+  the user is elsewhere, pass `timezone` explicitly.
+- Relative hours/minutes add in UTC, while days/weeks follow local calendar days
+  across DST. A naive local time in a DST gap or overlap is rejected: ask for an
+  explicit UTC offset or `Z` instead of guessing.
 - Do not rebuild the forecast from `fetch_point_data`; it is for extra parameters,
   not a second opinion on waves.
 - Do not call `surf_forecast` repeatedly looking for a better answer. Within three

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from surf_pal import timeutil
 from surf_pal.timeutil import (
     api_timestamp,
     clamp_window,
@@ -82,3 +83,62 @@ def test_api_timestamp_and_local_iso() -> None:
 def test_unknown_timezone_is_a_value_error() -> None:
     with pytest.raises(ValueError, match="Unknown timezone"):
         resolve_timezone("Mars/Olympus_Mons")
+
+
+def test_dst_fall_back_relative_hours_add_in_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_york = resolve_timezone("America/New_York")
+    # 06:00Z on 2026-11-01 is 01:00 EST (the second 01:00, after fall-back).
+    monkeypatch.setattr(timeutil, "now_utc", lambda: datetime(2026, 11, 1, 6, 0, tzinfo=UTC))
+    assert parse_when("now", tz=new_york) == datetime(2026, 11, 1, 6, 0, tzinfo=UTC)
+    assert parse_when("+0h", tz=new_york) == datetime(2026, 11, 1, 6, 0, tzinfo=UTC)
+    assert parse_when("+1h", tz=new_york) == datetime(2026, 11, 1, 7, 0, tzinfo=UTC)
+    assert parse_when("+0m", tz=new_york) == datetime(2026, 11, 1, 6, 0, tzinfo=UTC)
+
+
+def test_dst_fall_back_calendar_day_vs_utc_hours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_york = resolve_timezone("America/New_York")
+    # 2026-10-31 09:00 EDT. Adding a calendar day keeps 09:00 local (25 h later).
+    monkeypatch.setattr(timeutil, "now_utc", lambda: datetime(2026, 10, 31, 13, 0, tzinfo=UTC))
+    assert parse_when("+1d", tz=new_york) == datetime(2026, 11, 1, 14, 0, tzinfo=UTC)
+    assert parse_when("+7d", tz=new_york) == datetime(2026, 11, 7, 14, 0, tzinfo=UTC)
+    assert parse_when("+24h", tz=new_york) == datetime(2026, 11, 1, 13, 0, tzinfo=UTC)
+
+
+def test_dst_calendar_today_and_tomorrow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_york = resolve_timezone("America/New_York")
+    monkeypatch.setattr(timeutil, "now_utc", lambda: datetime(2026, 11, 1, 6, 0, tzinfo=UTC))
+    assert parse_when("today", tz=new_york) == datetime(2026, 11, 1, 4, 0, tzinfo=UTC)
+    assert parse_when("tomorrow", tz=new_york) == datetime(2026, 11, 2, 5, 0, tzinfo=UTC)
+
+
+def test_dst_spring_forward_today_and_calendar_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_york = resolve_timezone("America/New_York")
+    # 2026-03-08 06:30Z is 01:30 EST; 02:00 local jumps to 03:00.
+    monkeypatch.setattr(timeutil, "now_utc", lambda: datetime(2026, 3, 8, 6, 30, tzinfo=UTC))
+    assert parse_when("today", tz=new_york) == datetime(2026, 3, 8, 5, 0, tzinfo=UTC)
+    assert parse_when("tomorrow", tz=new_york) == datetime(2026, 3, 9, 4, 0, tzinfo=UTC)
+    assert parse_when("+1d", tz=new_york) == datetime(2026, 3, 9, 5, 30, tzinfo=UTC)
+    assert parse_when("+1h", tz=new_york) == datetime(2026, 3, 8, 7, 30, tzinfo=UTC)
+
+
+def test_naive_dst_gap_and_overlap_require_explicit_offset() -> None:
+    new_york = resolve_timezone("America/New_York")
+    with pytest.raises(ValueError, match="does not exist"):
+        parse_when("2026-03-08T02:30", tz=new_york)
+    with pytest.raises(ValueError, match="ambiguous"):
+        parse_when("2026-11-01T01:30", tz=new_york)
+
+    assert parse_when("2026-11-01T01:30-04:00", tz=new_york) == datetime(
+        2026, 11, 1, 5, 30, tzinfo=UTC
+    )
+    assert parse_when("2026-11-01T01:30-05:00", tz=new_york) == datetime(
+        2026, 11, 1, 6, 30, tzinfo=UTC
+    )
