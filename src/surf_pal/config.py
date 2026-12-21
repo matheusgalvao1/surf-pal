@@ -12,6 +12,8 @@ Everything is environment driven so the server can run from any directory:
   ``profile_id`` stores its spots at ``<root>/<profile_id>/spots.json``.
 * ``SURF_PAL_ALLOW_REFRESH`` - set ``0`` to ignore ``refresh=true`` and use
   normal cache lookup (default ``1``).
+* ``SURF_PAL_DAILY_CALL_BUDGET`` - persistent daily outbound call budget for
+  Open-Meteo including retries (default ``9000``; ``0`` disables).
 * ``SURF_PAL_CACHE_TTL`` - seconds to reuse identical API responses.
 """
 
@@ -28,6 +30,7 @@ DEFAULT_SOURCE = "all"
 DEFAULT_PROVIDER = "stormglass"
 DEFAULT_TIMEZONE = "UTC"
 DEFAULT_UNITS = "metric"
+DEFAULT_DAILY_CALL_BUDGET = 9000
 DEFAULT_IDEAL_HEIGHT_M = (0.8, 2.5)
 DEFAULT_IDEAL_PERIOD_S = (8.0, 14.0)
 
@@ -137,6 +140,15 @@ def allow_refresh() -> bool:
     """False when hosts disable model/user-triggered ``refresh=true``."""
     raw = os.environ.get("SURF_PAL_ALLOW_REFRESH", "").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+def get_daily_call_budget() -> int:
+    """Persistent UTC-day Open-Meteo outbound budget; 0 disables."""
+    raw = get_setting("SURF_PAL_DAILY_CALL_BUDGET", str(DEFAULT_DAILY_CALL_BUDGET))
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_DAILY_CALL_BUDGET
 
 
 def spots_path(profile_id: str | None = None) -> Path:

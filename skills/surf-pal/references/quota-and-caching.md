@@ -11,7 +11,8 @@ forecast is not current.
 | Open-Meteo | 10,000 calls/day (300k/month), keyless | 2 calls (marine + weather) | 168 h |
 
 Both use the same 3-hour snapshot TTL and 48-hour stale fallback. Open-Meteo has
-no quota block (`quota: null`) and is rate-limited rather than quota-exhausted.
+no API quota block (`quota: null`), is rate-limited, and can be capped by the
+host's persistent `SURF_PAL_DAILY_CALL_BUDGET`.
 
 ## Cost per call
 
@@ -59,11 +60,23 @@ under `SURF_PAL_CACHE_DIR`:
 | `astronomy` | 24 h | 7 days |
 | OSM search/reverse/coastline | 24 h | 7 days |
 
-Entries are written atomically. Concurrent identical misses are coalesced by
-normalized key (provider, rounded coordinates to ~11 m, window/source/datum or
-output timezone), so two simultaneous calls share one upstream request. OSM
-requests stay globally paced to at most one per second; cache hits and coalesced
-waiters do not make extra requests.
+Entries are written atomically, expire after their stale horizon, and are capped
+by entry count and total size per namespace; the OSM in-memory cache is also
+bounded. A broken cache directory is treated as a miss, not an error. Concurrent
+identical misses are coalesced by normalized key (provider, rounded coordinates
+to ~11 m, window/source/datum or output timezone, geocoder URL), so two
+simultaneous calls share one upstream request. OSM requests stay globally paced to
+at most one per second; cache hits, coalesced waiters and stale fallbacks do not
+make extra requests.
+
+## Open-Meteo daily call budget
+
+A host may configure `SURF_PAL_DAILY_CALL_BUDGET` (default 9000; `0` disables). At
+the Open-Meteo transport boundary, every outbound attempt including retries
+reserves one unit in `<SURF_PAL_CACHE_DIR>/openmeteo_budget.json` for the UTC day;
+a forecast fetch normally uses 2. The counter survives restarts. When exhausted,
+the tool reports `Open-Meteo daily call budget exhausted`; cached forecasts,
+tides, astronomy and geocode results still work. Do not retry around it.
 
 ## Stale fallback
 

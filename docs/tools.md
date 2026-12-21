@@ -125,14 +125,16 @@ marks a snapshot reused after the API failed or the quota ran out. On Open-Meteo
 tide_extremes(lat, lng, start?, end?, hours=48, datum="MSL", units?, timezone?)
 ```
 
-High and low tides. On Stormglass they come from the nearest station and always cost
-one request (`basis: "api"`). On Open-Meteo they are derived from modelled
+High and low tides. On Stormglass they come from the nearest station
+(`basis: "api"`). On Open-Meteo they are derived from modelled
 `sea_level_height_msl` (`basis: "derived"`, `station: null`) and are approximate
-near coasts.
+near coasts. Cached on disk for 3 h fresh / 48 h stale fallback; one request on a
+cache miss.
 
 Returns `extremes` (`time`, `time_local`, `label`, `type` of `high`/`low`,
-`height`), `station` (`name`, `distance_km`, …, or `null`), `datum`, `units`, plus
-a `caveat` when the station is more than 40 km away.
+`height`), `station` (`name`, `distance_km`, …, or `null`), `datum`, `units`,
+`data` (`fetched_at_local`, `age_minutes`, `cached`, `stale`), plus a `caveat` when
+the station is more than 40 km away.
 
 Tip: `datum` accepts `LAT`, `MLLW`, `MLW`, `MSL`, `MHW`, `MHHW`, `HAT` on
 Stormglass; Open-Meteo supports `MSL` only.
@@ -148,8 +150,10 @@ tide_sea_level(lat, lng, start?, end?, hours=24, datum="MSL",
 
 Hourly sea level. Returns `sea_level` rows with `height` and `trend`
 (`rising`/`falling`/`steady` versus the previous returned row), plus `station`
-(`null` on Open-Meteo), `datum`, `units`, `basis`. One request. Open-Meteo uses
-modelled sea level referenced to `MSL`, so that is the only supported datum.
+(`null` on Open-Meteo), `datum`, `units`, `basis`, and `data`
+(`fetched_at_local`, `age_minutes`, `cached`, `stale`). Cached 3 h fresh / 48 h
+stale fallback; one request on a cache miss. Open-Meteo uses modelled sea level
+referenced to `MSL`, so that is the only supported datum.
 
 ---
 
@@ -160,9 +164,11 @@ astronomy(lat, lng, start?, days=3, timezone?)
 ```
 
 Sunrise, sunset, civil/nautical/astronomical dawn and dusk, daylight hours, and
-moonrise/moonset/illumination/phase per day. One request. `days` is 1-14.
-Open-Meteo supplies sunrise/sunset only; the dawn fields and moon fields are
-`null` there.
+moonrise/moonset/illumination/phase per day. Rows are filtered to the requested
+local calendar days in the effective output timezone. Cached 24 h fresh / 7-day
+stale fallback; one request on a cache miss. Open-Meteo supplies sunrise/sunset
+only; the dawn fields and moon fields are `null` there. Returns `days`, `timezone`,
+`data` (`fetched_at_local`, `age_minutes`, `cached`, `stale`) and `quota`.
 
 ---
 

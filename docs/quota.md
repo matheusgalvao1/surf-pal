@@ -87,8 +87,25 @@ Coordinates are rounded to 4 decimals (~11 m), matching forecast snapshots.
 Open-Meteo transient failures use bounded backoff with up to three attempts and
 honor `Retry-After` when it fits the bound; a 429 or repeated 5xx opens a short
 cooldown so bursts do not hammer the API. A larger `Retry-After` skips the sleep
-and opens the cooldown immediately, falling back to stale cache if available.
+and opens the cooldown immediately, falling back to stale cache if available. The
+cooldown records the deadline even while a retry is in flight, only one recovery
+probe is admitted after it expires, older in-flight responses cannot clear a newer
+cooldown, and quota cooldowns are never shortened by transient failures.
 Stormglass requests keep their single retry behavior.
+
+Disk namespaces expire entries after their stale horizon and enforce entry/byte
+caps; the OSM in-memory cache is bounded too, and cache filesystem failures are
+treated as best-effort misses so a broken cache directory never breaks a fetch.
+
+## Persistent Open-Meteo call budget
+
+`SURF_PAL_DAILY_CALL_BUDGET` (default **9000**; set `0` to disable) caps outbound
+Open-Meteo HTTP attempts per UTC day at the transport boundary. Every outbound
+attempt is reserved before it is sent, including retries; a forecast fetch uses two
+attempts (marine + weather). The counter persists as an atomic file
+`<SURF_PAL_CACHE_DIR>/openmeteo_budget.json` across autostop/restarts and resets at
+00:00 UTC. When exhausted, the client raises `ProviderQuotaError` without hitting
+the network; cached snapshots, resource caches and geocode hits remain usable.
 
 ## When a call costs a request
 
@@ -112,7 +129,7 @@ does not postpone the refresh.
 | A window past the snapshot's end (e.g. day 11) | 1 / 2 |
 | The same place with a different `source` | 1 / 2 |
 | A coordinate ~15 m away | 1 / 2 - it is a different file |
-| `refresh=true` | 1 / 2 |
+| `refresh=true` | 1 / 2 (0 if the host disabled refresh) |
 
 `tide_extremes`, `tide_sea_level`, `astronomy` and `get_elevation` cost one
 request on a cache miss, however recent the forecast snapshot is; the first three
@@ -166,6 +183,7 @@ break again is free. With Open-Meteo the same habits fit comfortably inside
 | `422` | The API rejected a parameter or coordinate; the detail is passed through. |
 | `429` | Open-Meteo rate limit: bounded retries honor `Retry-After`, then a short cooldown; serve stale cache if available, then report the wait. |
 | `5xx` / timeout | Bounded retry, then a stale snapshot/cache if one exists, then an error. |
+| `Open-Meteo daily call budget exhausted` | The persistent `SURF_PAL_DAILY_CALL_BUDGET` (default 9000 calls/UTC day) is used up; cached results still work. Wait for 00:00 UTC or raise/disable the host budget. |
 
 Requests that fail are not cached, so a failure does not silently poison later
 answers.

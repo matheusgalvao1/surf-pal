@@ -17,6 +17,7 @@ import unicodedata
 import weakref
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2 as httpx
@@ -26,7 +27,7 @@ from .cache import (
     OSM_CACHE_TTL_HOURS,
     DiskCache,
     cache_key,
-    cached_call,
+    cached_call_with_meta,
     coord_key,
 )
 from .config import contact_email, geocoder_url
@@ -293,6 +294,7 @@ class OsmClient:
         user_agent: str | None = None,
         min_interval: float = 1.0,
         cache_ttl: float = 24 * 3600,
+        max_cache_entries: int = 128,
     ) -> None:
         contact = contact_email()
         agent = user_agent or f"surf-pal/0.1 (+{PROJECT_URL}"
@@ -303,9 +305,10 @@ class OsmClient:
         self.user_agent = agent
         self.min_interval = min_interval
         self.cache_ttl = cache_ttl
+        self.max_cache_entries = max(1, max_cache_entries)
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
-        self._disk = DiskCache("osm")
+        self._disk = DiskCache("osm", stale_hours=OSM_CACHE_MAX_STALE_HOURS)
         self._cache: dict[str, tuple[float, Any]] = {}
 
     def _client(self) -> httpx.AsyncClient:
@@ -346,10 +349,13 @@ class OsmClient:
         encode: Any = lambda value: value,
         decode: Any = lambda value: value,
     ) -> Any:
+        now_mono = time.monotonic()
         hit = self._cache.get(key)
-        if hit and hit[0] > time.monotonic():
-            return hit[1]
-        value = await cached_call(
+        if hit is not None:
+            if hit[0] > now_mono:
+                return hit[1]
+            self._cache.pop(key, None)
+        outcome = await cached_call_with_meta(
             self._disk,
             key,
             ttl_hours=OSM_CACHE_TTL_HOURS,
@@ -359,9 +365,26 @@ class OsmClient:
             decode=decode,
             fallback_errors=(OsmError,),
         )
-        if self.cache_ttl > 0:
-            self._cache[key] = (time.monotonic() + self.cache_ttl, value)
-        return value
+        if self.cache_ttl > 0 and not outcome.stale:
+            age_seconds = max(0.0, (datetime.now(UTC) - outcome.fetched_at).total_seconds())
+            window = min(float(self.cache_ttl), OSM_CACHE_TTL_HOURS * 3600.0)
+            remaining = window - age_seconds
+            if remaining > 0:
+                self._remember(key, outcome.value, remaining)
+            else:
+                self._cache.pop(key, None)
+        elif outcome.stale:
+            # Do not promote a stale disk fallback into a fresh in-memory entry.
+            self._cache.pop(key, None)
+        return outcome.value
+
+    def _remember(self, key: str, value: Any, ttl_seconds: float) -> None:
+        now_mono = time.monotonic()
+        self._cache[key] = (now_mono + ttl_seconds, value)
+        for expired in [k for k, (expiry, _) in self._cache.items() if expiry <= now_mono]:
+            self._cache.pop(expired, None)
+        while len(self._cache) > self.max_cache_entries:
+            self._cache.pop(next(iter(self._cache)), None)
 
     async def search(self, query: str, *, limit: int = 5) -> list[Place]:
         """Find places by name, ranked so beaches and exact names come first.
@@ -371,10 +394,16 @@ class OsmClient:
         Mariscal" is the sand). When the first answer contains no beach, the query
         is retried with a beach word and the results are merged.
         """
-        results = await self._search_once(query, limit)
+        results = list(await self._search_once(query, limit))
         if not any(place.kind.endswith("beach") for place in results):
             for word in ("beach", "praia"):
-                results.extend(await self._search_once(f"{query} {word}", limit))
+                try:
+                    extra = await self._search_once(f"{query} {word}", limit)
+                except OsmError:
+                    if results:
+                        break
+                    raise
+                results.extend(list(extra))
                 if any(place.kind.endswith("beach") for place in results):
                     break
 
@@ -388,9 +417,11 @@ class OsmClient:
             "limit": max(limit * 3, 6),
         }
 
+        url = geocoder_url()
+
         async def fetch() -> list[Place]:
             try:
-                response = await self._request("GET", geocoder_url(), params=params)
+                response = await self._request("GET", url, params=params)
             except httpx.HTTPError as exc:
                 raise OsmError(f"Geocoder unreachable: {exc}") from exc
             if response.status_code != 200:
@@ -400,10 +431,10 @@ class OsmClient:
             except ValueError as exc:
                 raise OsmError("Geocoder returned a non-JSON response.") from exc
             if not isinstance(payload, list):
-                return []
+                raise OsmError("Geocoder returned an unexpected response.")
             return [place for item in payload if (place := _place_from(item)) is not None]
 
-        key = cache_key("search", " ".join(query.strip().lower().split()), limit)
+        key = cache_key("search", url, " ".join(query.strip().lower().split()), limit)
         return await self._cached(
             key,
             fetch,
@@ -420,29 +451,36 @@ class OsmClient:
         where that finds nothing.
         """
         base = {"lat": lat, "lon": lng, "format": "jsonv2", "addressdetails": 1, "zoom": 16}
+        url = geocoder_url() + "/reverse"
 
         async def fetch() -> Place | None:
+            last_error: OsmError | None = None
             for extra in ({"layer": "natural"}, {}):
                 try:
-                    response = await self._request(
-                        "GET", geocoder_url() + "/reverse", params={**base, **extra}
-                    )
+                    response = await self._request("GET", url, params={**base, **extra})
                 except httpx.HTTPError as exc:
                     raise OsmError(f"Geocoder unreachable: {exc}") from exc
                 if response.status_code != 200:
+                    last_error = OsmError(f"Geocoder returned HTTP {response.status_code}.")
                     continue
                 try:
                     payload = response.json()
                 except ValueError:
+                    last_error = OsmError("Geocoder returned a non-JSON response.")
                     continue
-                if not isinstance(payload, dict) or payload.get("error"):
+                if not isinstance(payload, dict):
+                    last_error = OsmError("Geocoder returned an unexpected response.")
+                    continue
+                if payload.get("error"):
                     continue
                 place = _place_from(payload)
                 if place is not None and place.name:
                     return place
+            if last_error is not None:
+                raise last_error
             return None
 
-        key = cache_key("reverse", coord_key(lat, lng))
+        key = cache_key("reverse", url, coord_key(lat, lng))
         return await self._cached(
             key,
             fetch,
@@ -459,7 +497,7 @@ class OsmClient:
             except OsmError:
                 return await self._coastline_map_api(lat, lng, radius_m)
 
-        key = cache_key("coastline", coord_key(lat, lng), radius_m)
+        key = cache_key("coastline", OSM_MAP_URL, coord_key(lat, lng), radius_m)
         return await self._cached(
             key,
             fetch,

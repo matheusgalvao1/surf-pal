@@ -653,3 +653,386 @@ async def test_astronomy_explicit_zone_differs_from_spot_zone(
     rows = payload["days"]
     assert [row["date"] for row in rows] == ["2026-12-21"]
     assert rows[0]["sunrise"].startswith("2026-12-21T18:40+00:00")
+
+
+async def test_sibling_429_stops_other_request_retry() -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+    triggered = False
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        lat = request.url.params.get("latitude")
+        if lat == "-22.97":
+            if calls <= 2:
+                return httpx.Response(503, text="busy")
+            return httpx.Response(200, json=_fixture("sea_level"))
+        return httpx.Response(
+            429, headers={"Retry-After": "30"}, json={"error": True, "reason": "limit"}
+        )
+
+    client = OpenMeteoClient(
+        transport=httpx.MockTransport(handler),
+        cache_ttl=0,
+        max_attempts=3,
+        backoff_seconds=1,
+        max_backoff_seconds=8,
+        cooldown_seconds=5,
+        clock=lambda: now[0],
+        sleep=lambda delay: _fake_sleep(delay),
+    )
+    provider = OpenMeteoProvider(client)
+
+    async def _fake_sleep(delay: float) -> None:
+        nonlocal triggered
+        sleeps.append(delay)
+        now[0] += delay
+        if not triggered:
+            triggered = True
+            with pytest.raises(ProviderQuotaError):
+                await provider.fetch_sea_level(
+                    TideQuery(
+                        lat=-23.0,
+                        lng=-43.0,
+                        start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                        end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+                    )
+                )
+
+    with pytest.raises(ProviderQuotaError, match="cooling down"):
+        await provider.fetch_sea_level(
+            TideQuery(
+                lat=-22.97,
+                lng=-43.03,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+            )
+        )
+    assert calls == 2
+    assert sleeps == [1.0]
+
+
+async def test_older_inflight_200_does_not_clear_newer_quota_cooldown() -> None:
+    import asyncio
+
+    now = [0.0]
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        lat = request.url.params.get("latitude")
+        if lat == "-22.97":
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json=_fixture("sea_level"))
+        if lat == "-23.0":
+            return httpx.Response(
+                429, headers={"Retry-After": "30"}, json={"error": True, "reason": "limit"}
+            )
+        return httpx.Response(200, json=_fixture("sea_level"))
+
+    client = OpenMeteoClient(
+        transport=httpx.MockTransport(handler),
+        cache_ttl=0,
+        max_attempts=3,
+        backoff_seconds=1,
+        max_backoff_seconds=8,
+        cooldown_seconds=5,
+        clock=lambda: now[0],
+        sleep=lambda delay: _sleep_now(now, delay),
+    )
+    provider = OpenMeteoProvider(client)
+    query_a = TideQuery(
+        lat=-22.97,
+        lng=-43.03,
+        start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+        end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+    )
+    query_b = TideQuery(
+        lat=-23.0,
+        lng=-43.0,
+        start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+        end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+    )
+    task = asyncio.create_task(provider.fetch_sea_level(query_a))
+    await started.wait()
+    with pytest.raises(ProviderQuotaError):
+        await provider.fetch_sea_level(query_b)
+    release.set()
+    assert await task
+    assert calls == 2
+
+    with pytest.raises(ProviderQuotaError, match="cooling down"):
+        await provider.fetch_sea_level(
+            TideQuery(
+                lat=-24.0,
+                lng=-43.0,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+            )
+        )
+    assert calls == 2
+
+
+async def _sleep_now(now: list[float], delay: float) -> None:
+    now[0] += delay
+
+
+async def test_older_inflight_5xx_does_not_shorten_newer_quota_cooldown() -> None:
+    import asyncio
+
+    now = [0.0]
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        lat = request.url.params.get("latitude")
+        if lat == "-22.97":
+            started.set()
+            await release.wait()
+            return httpx.Response(503, text="busy")
+        if lat == "-23.0":
+            return httpx.Response(
+                429, headers={"Retry-After": "30"}, json={"error": True, "reason": "limit"}
+            )
+        return httpx.Response(200, json=_fixture("sea_level"))
+
+    client = OpenMeteoClient(
+        transport=httpx.MockTransport(handler),
+        cache_ttl=0,
+        max_attempts=1,
+        backoff_seconds=1,
+        max_backoff_seconds=8,
+        cooldown_seconds=5,
+        clock=lambda: now[0],
+        sleep=lambda delay: _sleep_now(now, delay),
+    )
+    provider = OpenMeteoProvider(client)
+    task = asyncio.create_task(
+        provider.fetch_sea_level(
+            TideQuery(
+                lat=-22.97,
+                lng=-43.03,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+            )
+        )
+    )
+    await started.wait()
+    with pytest.raises(ProviderQuotaError):
+        await provider.fetch_sea_level(
+            TideQuery(
+                lat=-23.0,
+                lng=-43.0,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+            )
+        )
+    release.set()
+    with pytest.raises(ProviderRequestError):
+        await task
+    assert calls == 2
+
+    now[0] = 10.0  # past short transient cooldown, still inside 30s quota deadline
+    with pytest.raises(ProviderQuotaError, match="cooling down"):
+        await provider.fetch_sea_level(
+            TideQuery(
+                lat=-24.0,
+                lng=-43.0,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+            )
+        )
+    assert calls == 2
+
+
+async def test_long_retry_after_is_not_capped_to_300_seconds() -> None:
+    now = [0.0]
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "400"},
+                json={"error": True, "reason": "limit"},
+            )
+        return httpx.Response(200, json=_fixture("sea_level"))
+
+    client = OpenMeteoClient(
+        transport=httpx.MockTransport(handler),
+        cache_ttl=0,
+        max_attempts=3,
+        backoff_seconds=0.5,
+        max_backoff_seconds=8,
+        cooldown_seconds=30,
+        clock=lambda: now[0],
+        sleep=lambda delay: _sleep_now(now, delay),
+    )
+    provider = OpenMeteoProvider(client)
+    query = TideQuery(
+        lat=-22.97,
+        lng=-43.03,
+        start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+        end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+    )
+    with pytest.raises(ProviderQuotaError, match="Retry after 400s"):
+        await provider.fetch_sea_level(query)
+    assert calls == 1
+
+    now[0] = 350.0
+    with pytest.raises(ProviderQuotaError, match="cooling down"):
+        await provider.fetch_sea_level(query)
+    assert calls == 1
+
+    now[0] = 401.0
+    result = await provider.fetch_sea_level(query)
+    assert len(result.points) == 5
+    assert calls == 2
+
+    result2 = await provider.fetch_sea_level(query)
+    assert len(result2.points) == 5
+    assert calls == 3
+
+
+async def test_recovery_probe_is_single_flight() -> None:
+    import asyncio
+
+    now = [0.0]
+    calls = 0
+    probe_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429, headers={"Retry-After": "5"}, json={"error": True, "reason": "limit"}
+            )
+        if calls == 2:
+            probe_started.set()
+            await release.wait()
+        return httpx.Response(200, json=_fixture("sea_level"))
+
+    client = OpenMeteoClient(
+        transport=httpx.MockTransport(handler),
+        cache_ttl=0,
+        max_attempts=1,
+        backoff_seconds=0.5,
+        max_backoff_seconds=8,
+        cooldown_seconds=5,
+        clock=lambda: now[0],
+        sleep=lambda delay: _sleep_now(now, delay),
+    )
+    provider = OpenMeteoProvider(client)
+    query = TideQuery(
+        lat=-22.97,
+        lng=-43.03,
+        start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+        end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+    )
+    with pytest.raises(ProviderQuotaError, match="429"):
+        await provider.fetch_sea_level(query)
+    assert calls == 1
+
+    now[0] = 5.0  # cooldown expired; next attempt is the recovery probe
+    probe = asyncio.create_task(provider.fetch_sea_level(query))
+    await probe_started.wait()
+    with pytest.raises(ProviderQuotaError, match="cooling down"):
+        await provider.fetch_sea_level(
+            TideQuery(
+                lat=-23.0,
+                lng=-43.0,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+            )
+        )
+    assert calls == 2
+    release.set()
+    result = await probe
+    assert len(result.points) == 5
+    assert calls == 2
+
+    await provider.fetch_sea_level(
+        TideQuery(
+            lat=-24.0,
+            lng=-43.0,
+            start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+            end=datetime(2026, 12, 8, 5, tzinfo=UTC),
+        )
+    )
+    assert calls == 3
+
+
+async def test_invalid_200_payloads_are_rejected_before_caching() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/marine"):
+            # Partly invalid: weather-like hourly data with no wave_height.
+            return httpx.Response(
+                200,
+                json={"hourly": {"time": [1796688000], "wind_speed_10m": [1.0]}},
+            )
+        return httpx.Response(200, json=_fixture("weather_forecast"))
+
+    client = OpenMeteoClient(
+        transport=httpx.MockTransport(handler),
+        cache_ttl=0,
+        max_attempts=1,
+        backoff_seconds=0,
+        cooldown_seconds=0,
+    )
+    provider = OpenMeteoProvider(client)
+    with pytest.raises(ProviderRequestError, match="invalid response"):
+        await provider.fetch_forecast(
+            ForecastQuery(
+                lat=-22.97,
+                lng=-43.03,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 9, 0, tzinfo=UTC),
+                model="all",
+            )
+        )
+    assert len(requests) == 1
+    assert client._cache == {}
+
+    requests.clear()
+
+    async def weather_invalid(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/marine"):
+            return httpx.Response(200, json=_fixture("marine_forecast"))
+        return httpx.Response(200, text="not json")
+
+    client2 = OpenMeteoClient(
+        transport=httpx.MockTransport(weather_invalid),
+        cache_ttl=0,
+        max_attempts=1,
+        backoff_seconds=0,
+        cooldown_seconds=0,
+    )
+    provider2 = OpenMeteoProvider(client2)
+    with pytest.raises(ProviderRequestError, match="invalid response"):
+        await provider2.fetch_forecast(
+            ForecastQuery(
+                lat=-22.97,
+                lng=-43.03,
+                start=datetime(2026, 12, 8, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 9, 0, tzinfo=UTC),
+                model="all",
+            )
+        )
+    assert client2._cache == {}

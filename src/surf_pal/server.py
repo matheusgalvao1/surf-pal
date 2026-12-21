@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import functools
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -33,9 +33,10 @@ from .cache import (
     SINGLE_FLIGHT,
     TIDE_CACHE_MAX_STALE_HOURS,
     TIDE_CACHE_TTL_HOURS,
+    CachedValue,
     DiskCache,
     cache_key,
-    cached_call,
+    cached_call_with_meta,
     coord_key,
 )
 from .config import (
@@ -444,7 +445,7 @@ async def _cached_tide_extremes(
     start: datetime,
     end: datetime,
     datum: str,
-) -> TideExtremes:
+) -> CachedValue:
     key = cache_key("tide_extremes", provider.name, coord_key(lat, lng), start, end, datum.upper())
 
     async def fetch() -> TideExtremes:
@@ -452,8 +453,8 @@ async def _cached_tide_extremes(
             TideQuery(lat=lat, lng=lng, start=start, end=end, datum=datum)
         )
 
-    return await cached_call(
-        DiskCache("tide_extremes"),
+    return await cached_call_with_meta(
+        DiskCache("tide_extremes", stale_hours=TIDE_CACHE_MAX_STALE_HOURS),
         key,
         ttl_hours=TIDE_CACHE_TTL_HOURS,
         max_stale_hours=TIDE_CACHE_MAX_STALE_HOURS,
@@ -471,7 +472,7 @@ async def _cached_sea_level(
     start: datetime,
     end: datetime,
     datum: str,
-) -> SeaLevelSeries:
+) -> CachedValue:
     key = cache_key("tide_sea_level", provider.name, coord_key(lat, lng), start, end, datum.upper())
 
     async def fetch() -> SeaLevelSeries:
@@ -479,8 +480,8 @@ async def _cached_sea_level(
             TideQuery(lat=lat, lng=lng, start=start, end=end, datum=datum)
         )
 
-    return await cached_call(
-        DiskCache("tide_sea_level"),
+    return await cached_call_with_meta(
+        DiskCache("tide_sea_level", stale_hours=SEA_LEVEL_CACHE_MAX_STALE_HOURS),
         key,
         ttl_hours=SEA_LEVEL_CACHE_TTL_HOURS,
         max_stale_hours=SEA_LEVEL_CACHE_MAX_STALE_HOURS,
@@ -498,7 +499,7 @@ async def _cached_astronomy(
     start: datetime,
     end: datetime,
     timezone: str,
-) -> list[AstronomyDay]:
+) -> CachedValue:
     key = cache_key("astronomy", provider.name, coord_key(lat, lng), start, end, timezone)
 
     async def fetch() -> list[AstronomyDay]:
@@ -506,8 +507,8 @@ async def _cached_astronomy(
             AstronomyQuery(lat=lat, lng=lng, start=start, end=end, timezone=timezone)
         )
 
-    return await cached_call(
-        DiskCache("astronomy"),
+    return await cached_call_with_meta(
+        DiskCache("astronomy", stale_hours=ASTRONOMY_CACHE_MAX_STALE_HOURS),
         key,
         ttl_hours=ASTRONOMY_CACHE_TTL_HOURS,
         max_stale_hours=ASTRONOMY_CACHE_MAX_STALE_HOURS,
@@ -516,6 +517,16 @@ async def _cached_astronomy(
         decode=_decode_astronomy,
         fallback_errors=(ProviderError,),
     )
+
+
+def _cache_data_block(outcome: CachedValue, tz: ZoneInfo) -> dict[str, Any]:
+    age_hours = max(0.0, (datetime.now(UTC) - outcome.fetched_at).total_seconds() / 3600.0)
+    return {
+        "fetched_at_local": local_iso(outcome.fetched_at, tz),
+        "age_minutes": round(age_hours * 60),
+        "cached": outcome.cached,
+        "stale": outcome.stale,
+    }
 
 
 def _snapshot_ttl_hours() -> float:
@@ -583,37 +594,29 @@ async def _point_snapshot(
         fetch_end,
     )
 
-    async def fetch_once() -> tuple[Snapshot, int, bool]:
-        current = store.find(lat, lng, source, start, end, provider=provider.name)
+    async def fetch_and_store() -> tuple[Snapshot, int]:
+        current = store.find(lat, lng, source, fetch_start, fetch_end, provider=provider.name)
         if (
             current is not None
             and not effective_refresh
             and current.age_hours() <= _snapshot_ttl_hours()
         ):
-            return current, 0, False
-        try:
-            bundle = await provider.fetch_forecast(
-                ForecastQuery(
-                    lat=lat,
-                    lng=lng,
-                    start=fetch_start,
-                    end=fetch_end,
-                    model=source,
-                )
+            return current, 0
+        bundle = await provider.fetch_forecast(
+            ForecastQuery(
+                lat=lat,
+                lng=lng,
+                start=fetch_start,
+                end=fetch_end,
+                model=source,
             )
-        except ProviderError:
-            stale = store.find(lat, lng, source, start, end, provider=provider.name)
-            if stale is not None and stale.age_hours() <= SNAPSHOT_MAX_STALE_HOURS:
-                return stale, 0, True
-            raise
-
+        )
         if not bundle.hours:
             raise ToolError(
                 f"{provider.display_name} returned no forecast hours for that point between "
                 f"{fetch_start.isoformat()} and {fetch_end.isoformat()}. "
                 "Check that the coordinates are at sea."
             )
-
         snapshot = Snapshot(
             lat=lat,
             lng=lng,
@@ -626,12 +629,18 @@ async def _point_snapshot(
             primary_model=bundle.primary_model,
         )
         store.save(snapshot)
-        return snapshot, bundle.requests_used, False
+        return snapshot, bundle.requests_used
 
-    (snapshot, requests_used, stale), is_leader = await SINGLE_FLIGHT.run(flight_key, fetch_once)
+    try:
+        (snapshot, requests_used), is_leader = await SINGLE_FLIGHT.run(flight_key, fetch_and_store)
+    except ProviderError:
+        own = store.find(lat, lng, source, start, end, provider=provider.name)
+        if own is not None and own.age_hours() <= SNAPSHOT_MAX_STALE_HOURS:
+            return own, 0, True
+        raise
     if not is_leader:
-        return snapshot, 0, stale
-    return snapshot, requests_used, stale
+        return snapshot, 0, False
+    return snapshot, requests_used, False
 
 
 def _snapshot_block(
@@ -827,7 +836,8 @@ async def tide_extremes(
     provider = get_provider()
     _require_capability(provider, Capability.TIDE_EXTREMES, "tide extremes")
 
-    tide = await _cached_tide_extremes(provider, lat, lng, start_dt, end_dt, datum)
+    tide_outcome = await _cached_tide_extremes(provider, lat, lng, start_dt, end_dt, datum)
+    tide = tide_outcome.value
 
     extremes = []
     for entry in tide.extremes:
@@ -853,6 +863,7 @@ async def tide_extremes(
         "units": _units_block(chosen_units),
         "timezone": str(tz),
         "station": station,
+        "data": _cache_data_block(tide_outcome, tz),
         "quota": _quota_info(),
     }
     if station and (station.get("distance_km") or 0) > 40:
@@ -921,7 +932,8 @@ async def tide_sea_level(
     provider = get_provider()
     _require_capability(provider, Capability.SEA_LEVEL, "sea level")
 
-    series = await _cached_sea_level(provider, lat, lng, start_dt, end_dt, datum)
+    series_outcome = await _cached_sea_level(provider, lat, lng, start_dt, end_dt, datum)
+    series = series_outcome.value
 
     levels: list[tuple[datetime, float]] = []
     for point in series.points:
@@ -958,6 +970,7 @@ async def tide_sea_level(
         "units": _units_block(chosen_units),
         "timezone": str(tz),
         "station": series.station.to_dict() if series.station is not None else None,
+        "data": _cache_data_block(series_outcome, tz),
         "quota": _quota_info(),
     }
     if not rows:
@@ -1005,12 +1018,14 @@ async def astronomy(
     provider = get_provider()
     _require_capability(provider, Capability.ASTRONOMY, "astronomy")
 
-    days = await _cached_astronomy(provider, lat, lng, start_dt, end_dt, str(tz))
+    days_outcome = await _cached_astronomy(provider, lat, lng, start_dt, end_dt, str(tz))
+    days = days_outcome.value
     rows = [astronomy_day_dict(day, tz) for day in days]
 
     return {
         "days": rows,
         "timezone": str(tz),
+        "data": _cache_data_block(days_outcome, tz),
         "quota": _quota_info(),
     }
 

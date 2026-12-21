@@ -101,9 +101,10 @@ question about the same break is free:
 - A `surf_forecast` call is free when a snapshot less than 3 hours old covers the
   window. Asking for another day, a tighter window or an hourly interval is local
   slicing, not a new request.
-- `refresh=true` spends a request (2 calls on Open-Meteo). Use it only when the
-  user asks for the newest run, and confirm the budget first. If the host set
-  `SURF_PAL_ALLOW_REFRESH=0`, it is ignored and behaves as a normal cache lookup.
+- Unless the host disabled it with `SURF_PAL_ALLOW_REFRESH=0`, `refresh=true`
+  spends a request (2 calls on Open-Meteo); use it only when the user asks for the
+  newest run and confirm the budget first. When disabled, it is ignored and
+  behaves as a normal cache lookup.
 - A cached answer may report `quota: null` because the `quota` block comes from
   the API response, and a cache hit made none. On Open-Meteo it is always `null`.
   Call `check_api_key` when you need the real number; it is free.
@@ -114,7 +115,9 @@ question about the same break is free:
 - If `quota.remaining` is 0 on Stormglass, work from the snapshot, mention the
   00:00 UTC reset, and never retry in a loop. On Open-Meteo a 429 is rate limiting:
   the client retries with bounded backoff, honors `Retry-After`, then cools down
-  and uses stale cache; do not retry in a hot loop either.
+  and uses stale cache; do not retry in a hot loop either. A host-configured
+  `SURF_PAL_DAILY_CALL_BUDGET` exhaustion means cached results still work but
+  upstream calls wait for the 00:00 UTC reset.
 
 ## Pitfalls
 
