@@ -7,7 +7,9 @@ Everything is environment driven so the server can run from any directory:
 * ``SURF_PAL_TIMEZONE``  - default IANA timezone for tool output (default ``UTC``).
 * ``SURF_PAL_UNITS``     - default unit system: ``metric``, ``imperial`` or ``surf``.
 * ``SURF_PAL_SOURCE``    - default model selection (provider-specific; ``all`` by default).
-* ``SURF_PAL_SPOTS_FILE``- path to a JSON file of named spots.
+* ``SURF_PAL_SPOTS_FILE``- path to a JSON file of named spots (legacy, no profile).
+* ``SURF_PAL_PROFILES_DIR`` - root directory for per-profile spot storage; a
+  ``profile_id`` stores its spots at ``<root>/<profile_id>/spots.json``.
 * ``SURF_PAL_ALLOW_REFRESH`` - set ``0`` to ignore ``refresh=true`` and use
   normal cache lookup (default ``1``).
 * ``SURF_PAL_CACHE_TTL`` - seconds to reuse identical API responses.
@@ -78,11 +80,15 @@ def get_provider_name() -> str:
     return get_setting("SURF_PAL_PROVIDER", DEFAULT_PROVIDER).lower()
 
 
-def get_default_spot() -> str | None:
+def get_default_spot(profile_id: str | None = None) -> str | None:
     """Spot used when a tool is called without coordinates.
 
-    ``SURF_PAL_DEFAULT_SPOT`` wins, then the ``default`` field of the spot file.
+    With no profile id, ``SURF_PAL_DEFAULT_SPOT`` wins, then the ``default``
+    field of the legacy spot file. A profile only uses its own file default:
+    the global environment variable and other profiles never leak into it.
     """
+    if profile_id is not None:
+        return file_default_spot(spots_path(profile_id))
     env = os.environ.get("SURF_PAL_DEFAULT_SPOT", "").strip()
     if env:
         return env
@@ -106,17 +112,47 @@ def geocoder_disabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+_PROFILE_ID = re.compile(r"^[0-9]{1,20}$")
+
+
+def validate_profile_id(profile_id: str) -> str:
+    """Validate an internal profile id (Telegram user ids are numeric).
+
+    Only digits are accepted so the id can never traverse outside the profiles
+    root or collide with another profile's directory.
+    """
+    value = str(profile_id).strip()
+    if not _PROFILE_ID.fullmatch(value):
+        raise ValueError("Invalid profile_id: expected 1-20 digits (a numeric Telegram user id).")
+    return value
+
+
+def profiles_root() -> Path | None:
+    """Root directory for profile-scoped spot storage, if configured."""
+    raw = os.environ.get("SURF_PAL_PROFILES_DIR", "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
 def allow_refresh() -> bool:
     """False when hosts disable model/user-triggered ``refresh=true``."""
     raw = os.environ.get("SURF_PAL_ALLOW_REFRESH", "").strip().lower()
     return raw not in {"0", "false", "no", "off"}
 
 
-def spots_path() -> Path:
+def spots_path(profile_id: str | None = None) -> Path:
     """Where the spot file lives.
 
-    Order: ``SURF_PAL_SPOTS_FILE``, ``~/.config/surf-pal/spots.json``, then ``./spots.json``.
+    With a ``profile_id``: ``<SURF_PAL_PROFILES_DIR>/<profile_id>/spots.json``.
+    Without one: legacy order ``SURF_PAL_SPOTS_FILE``,
+    ``~/.config/surf-pal/spots.json``, then ``./spots.json``.
     """
+    if profile_id is not None:
+        root = profiles_root()
+        if root is None:
+            raise ValueError(
+                "SURF_PAL_PROFILES_DIR is not set; cannot use profile_id for spot storage."
+            )
+        return root / validate_profile_id(profile_id) / "spots.json"
     explicit = os.environ.get("SURF_PAL_SPOTS_FILE", "").strip()
     if explicit:
         return Path(explicit).expanduser()
