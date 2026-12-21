@@ -49,7 +49,7 @@ def _localize_naive(local: datetime, zone: ZoneInfo) -> datetime:
     return chosen.astimezone(UTC)
 
 
-def _start_of_local_day(day: date, zone: ZoneInfo) -> datetime:
+def start_of_local_day(day: date, zone: ZoneInfo) -> datetime:
     local = datetime.combine(day, time.min)
     first = local.replace(tzinfo=zone, fold=0)
     second = local.replace(tzinfo=zone, fold=1)
@@ -103,9 +103,9 @@ def parse_when(
     if lowered == "now":
         return base_utc
     if lowered == "today":
-        return _start_of_local_day(local_now.date(), zone)
+        return start_of_local_day(local_now.date(), zone)
     if lowered == "tomorrow":
-        return _start_of_local_day(local_now.date() + timedelta(days=1), zone)
+        return start_of_local_day(local_now.date() + timedelta(days=1), zone)
 
     relative = _RELATIVE.match(text)
     if relative:

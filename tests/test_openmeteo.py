@@ -212,7 +212,7 @@ async def test_astronomy_labels_handle_dst_transition_dates() -> None:
             # Local midnights around the 2026-03-29 DST change.
             "time": [1774656000, 1774742400, 1774825200],
             "sunrise": [1774681200, 1774765800, 1774852080],
-            "sunset": [1774764000, 1774851300, 1774937700],
+            "sunset": [1774724400, 1774809000, 1774895280],
         },
     }
 
@@ -264,19 +264,16 @@ async def test_astronomy_tool_labels_rows_in_non_utc_timezone(
     payload = result.structured_content
     assert payload is not None
     rows = payload["days"]
-    # The inclusive end date is intentional and matches Stormglass for this input.
-    assert len(rows) == 4
+    assert len(rows) == 3
     assert [row["date"] for row in rows] == [
         "2026-12-21",
         "2026-12-22",
         "2026-12-23",
-        "2026-12-24",
     ]
     assert [row["day"] for row in rows] == [
         "Mon 21 Dec",
         "Tue 22 Dec",
         "Wed 23 Dec",
-        "Thu 24 Dec",
     ]
     assert rows[0]["sunrise"] == "2026-12-21T05:16-03:00"
     assert rows[0]["sunset"] == "2026-12-21T19:08-03:00"
@@ -443,3 +440,127 @@ async def test_astronomy_explicit_zone_differs_from_spot_zone(
     rows = payload["days"]
     assert [row["date"] for row in rows] == ["2026-12-21"]
     assert rows[0]["sunrise"].startswith("2026-12-21T18:40+00:00")
+
+
+async def test_astronomy_omitted_start_returns_exact_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    fixed_completion = datetime(2026, 12, 21, 17, 0, tzinfo=UTC)
+    monkeypatch.setattr("surf_pal.timeutil.now_utc", lambda: fixed_completion)
+    monkeypatch.setattr(server, "now_utc", lambda: fixed_completion)
+    seen: dict[str, str] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json=_astronomy_payload(
+                "America/Sao_Paulo",
+                [date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23)],
+            ),
+        )
+
+    provider = OpenMeteoProvider(
+        OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0)
+    )
+    monkeypatch.setattr(server, "_provider", provider)
+    result = await server.mcp.call_tool(
+        "astronomy",
+        {
+            "lat": -27.158,
+            "lng": -48.492,
+            "days": 2,
+            "timezone": "America/Sao_Paulo",
+        },
+    )
+    payload = result.structured_content
+    assert payload is not None
+    assert seen["start_date"] == "2026-12-21"
+    assert seen["end_date"] == "2026-12-22"
+    assert [row["date"] for row in payload["days"]] == [
+        "2026-12-21",
+        "2026-12-22",
+    ]
+
+
+async def test_astronomy_non_midnight_start_returns_exactly_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    seen: dict[str, str] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json=_astronomy_payload(
+                "America/Sao_Paulo",
+                [date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23)],
+            ),
+        )
+
+    provider = OpenMeteoProvider(
+        OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0)
+    )
+    monkeypatch.setattr(server, "_provider", provider)
+    result = await server.mcp.call_tool(
+        "astronomy",
+        {
+            "lat": -27.158,
+            "lng": -48.492,
+            "start": "2026-12-21T17:00:00+00:00",
+            "days": 1,
+            "timezone": "America/Sao_Paulo",
+        },
+    )
+    payload = result.structured_content
+    assert payload is not None
+    assert seen["start_date"] == "2026-12-21"
+    assert seen["end_date"] == "2026-12-21"
+    assert [row["date"] for row in payload["days"]] == ["2026-12-21"]
+
+
+async def test_astronomy_events_assigned_by_own_output_date_across_zones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    seen: dict[str, str] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json=_astronomy_payload(
+                "Australia/Sydney",
+                [date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23)],
+            ),
+        )
+
+    provider = OpenMeteoProvider(
+        OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0)
+    )
+    monkeypatch.setattr(server, "_provider", provider)
+    result = await server.mcp.call_tool(
+        "astronomy",
+        {
+            "lat": -33.8688,
+            "lng": 151.2093,
+            "start": "2026-12-21T00:00",
+            "days": 2,
+            "timezone": "America/Los_Angeles",
+        },
+    )
+    payload = result.structured_content
+    assert payload is not None
+    assert seen["start_date"] == "2026-12-21"
+    assert seen["end_date"] == "2026-12-23"
+    rows = payload["days"]
+    assert [row["date"] for row in rows] == ["2026-12-21", "2026-12-22"]
+    assert rows[0]["sunrise"] == "2026-12-21T10:40-08:00"
+    assert rows[0]["sunset"] == "2026-12-21T00:10-08:00"
+    assert rows[1]["sunrise"] == "2026-12-22T10:40-08:00"
+    assert rows[1]["sunset"] == "2026-12-22T00:10-08:00"

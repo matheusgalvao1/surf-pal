@@ -110,16 +110,6 @@ def _zone(name: Any, fallback: ZoneInfo) -> ZoneInfo:
     return fallback
 
 
-def _day_date(value: Any, location_tz: ZoneInfo) -> date | None:
-    if isinstance(value, str):
-        try:
-            return date.fromisoformat(value)
-        except ValueError:
-            pass
-    moment = _parse_timestamp(value)
-    return moment.astimezone(location_tz).date() if moment is not None else None
-
-
 def _requested_output_dates(start: datetime, end: datetime, output_tz: ZoneInfo) -> list[date]:
     """Local calendar dates in output_tz touched by the [start, end) window."""
     first = start.astimezone(output_tz).date()
@@ -507,23 +497,26 @@ class OpenMeteoProvider:
         sunrises = daily.get("sunrise") if isinstance(daily.get("sunrise"), list) else []
         sunsets = daily.get("sunset") if isinstance(daily.get("sunset"), list) else []
         wanted = set(requested_dates)
-        chosen: dict[date, AstronomyDay] = {}
-        for index, raw_day in enumerate(times):
-            day_date = _day_date(raw_day, location_tz)
-            if day_date is None:
-                continue
-            sunrise = None
-            sunset = None
-            if index < len(sunrises):
-                sunrise = _parse_timestamp(sunrises[index])
-            if index < len(sunsets):
-                sunset = _parse_timestamp(sunsets[index])
-            # Label the row by the local calendar date of its sunrise/sunset in the
-            # caller's output timezone, so the row date always matches the displayed
-            # sunrise/sunset even when that differs from the UTC or location date.
-            anchor = sunrise or sunset
-            local_day = anchor.astimezone(output_tz).date() if anchor is not None else day_date
-            if local_day not in wanted or local_day in chosen:
+        sunrises_by_day: dict[date, datetime] = {}
+        sunsets_by_day: dict[date, datetime] = {}
+        for index in range(len(times)):
+            # Assign each event by its own calendar date in the caller's output
+            # timezone; sunrise and sunset can land on different output dates.
+            sunrise = _parse_timestamp(sunrises[index]) if index < len(sunrises) else None
+            sunset = _parse_timestamp(sunsets[index]) if index < len(sunsets) else None
+            if sunrise is not None:
+                day = sunrise.astimezone(output_tz).date()
+                if day in wanted and day not in sunrises_by_day:
+                    sunrises_by_day[day] = sunrise
+            if sunset is not None:
+                day = sunset.astimezone(output_tz).date()
+                if day in wanted and day not in sunsets_by_day:
+                    sunsets_by_day[day] = sunset
+        days: list[AstronomyDay] = []
+        for local_day in requested_dates:
+            sunrise = sunrises_by_day.get(local_day)
+            sunset = sunsets_by_day.get(local_day)
+            if sunrise is None and sunset is None:
                 continue
             day_time = datetime(
                 local_day.year,
@@ -532,8 +525,14 @@ class OpenMeteoProvider:
                 12,
                 tzinfo=output_tz,
             ).astimezone(UTC)
-            chosen[local_day] = AstronomyDay(time=day_time, sunrise=sunrise, sunset=sunset)
-        return [chosen[day] for day in requested_dates if day in chosen]
+            days.append(
+                AstronomyDay(
+                    time=day_time,
+                    sunrise=sunrise,
+                    sunset=sunset,
+                )
+            )
+        return days
 
     async def fetch_elevation(self, lat: float, lng: float) -> Elevation:
         payload = await self.client.get(
