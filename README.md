@@ -50,11 +50,12 @@ with no notion of a break. This server does the interpretation once:
 | `set_default_spot` | Make a saved break the daily default | 0 |
 | `check_api_key` | Key valid? How much quota left? | 0 |
 
-Costs are Stormglass requests; with Open-Meteo a `surf_forecast` fetch uses 2 calls
-from its much larger keyless budget, and `fetch_point_data`/`find_tide_stations`
-are unavailable. Forecast snapshots, tides, sea level, astronomy and OSM lookups
-are cached on disk with stale fallback, and identical concurrent misses share one
-upstream request. See [docs/quota.md](docs/quota.md).
+Costs are Stormglass requests; with Open-Meteo a `surf_forecast` fetch uses 2 HTTP
+requests, normally 3 local quota units (marine 2 + weather 1), and
+`fetch_point_data`/`find_tide_stations` are unavailable. Forecast snapshots, tides,
+sea level, astronomy and OSM lookups are cached on disk with stale fallback, and
+identical concurrent misses share one upstream request. See
+[docs/quota.md](docs/quota.md).
 
 Typical flow: `list_spots` → `surf_forecast` → `tide_extremes` or `astronomy` when
 time of day matters. For a new beach: `find_spot` → confirm → `describe_spot` →
