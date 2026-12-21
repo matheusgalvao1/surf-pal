@@ -58,9 +58,10 @@ Requesting every model costs the same single request, so each hour also reports:
 "confidence": "medium"
 ```
 
-`model_spread` is the min/max across the models that reported the parameter. The
-primary value is the `sg` (Stormglass AI) dataset when present, otherwise the mean
-of the models.
+`model_spread` is the min/max across the models that reported the parameter. On
+Stormglass the primary value is the `sg` (Stormglass AI) dataset when present,
+otherwise the mean of the models. Open-Meteo uses one model (`best_match` or the
+selected marine model), so `model_spread` and `confidence` are omitted.
 
 `confidence` is derived from the wave-height spread relative to the primary value:
 
@@ -89,7 +90,8 @@ turn in the forecast, with suspicion. It is absent when only one model reports.
 
 * It is a heuristic tuned for a human's go/no-go decision, not a competition
   forecast. Two breaks with the same numbers can surf differently.
-* Stormglass is a model; onshore reefs, banks and local bathymetry are not in it.
+* Both forecast providers are models; onshore reefs, banks and local bathymetry are
+  not in them.
 * `sea_level` in a forecast row is **not tide** (it is a small residual relative to
   MSL). Use `tide_extremes` or `tide_sea_level`.
 * Not a safety tool: rocks, rips, crowds and local rules are on you.

@@ -1,0 +1,7 @@
+{
+  "data": [
+    {"name": "far", "lat": 0.9, "lng": 0.9, "source": "sg"},
+    {"name": "near", "lat": 0.01, "lng": 0.01, "source": "sg"}
+  ],
+  "meta": {"dailyQuota": 10, "requestCount": 7, "cost": 0}
+}

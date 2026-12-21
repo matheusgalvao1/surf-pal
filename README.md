@@ -1,8 +1,8 @@
 # Surf Pal
 
-An MCP server that turns [Stormglass](https://stormglass.io) marine data into surf
-forecast answers: waves, swell, wind, tide and water temperature, scored 0-10 with
-a plain-language reason.
+An MCP server that turns marine forecasts - from [Stormglass](https://stormglass.io)
+or keyless [Open-Meteo](https://open-meteo.com) - into surf forecast answers: waves,
+swell, wind, tide and water temperature, scored 0-10 with a plain-language reason.
 
 ```
 surf_forecast(spot="itacoatiara")
@@ -10,10 +10,10 @@ surf_forecast(spot="itacoatiara")
      score 9.6 / 10 "epic"   best window Mon 20:00 - Tue 02:00
 ```
 
-Any MCP-capable agent can use it over stdio. One wide request per spot - 240 hours,
-every parameter, every model, for one credit - is cached on disk, so follow-up
-questions about the same break are free and the free tier's 10 requests/day go a
-long way.
+Any MCP-capable agent can use it over stdio. One wide forecast fetch per spot is
+cached on disk, so follow-up questions about the same break are free - with
+Stormglass that is 240 hours, every parameter and every model for one credit; with
+keyless Open-Meteo it is 168 hours using two calls from a 10,000/day free budget.
 
 ## Why not call the API directly
 
@@ -48,6 +48,10 @@ with no notion of a break. This server does the interpretation once:
 | `set_default_spot` | Make a saved break the daily default | 0 |
 | `check_api_key` | Key valid? How much quota left? | 0 |
 
+Costs are Stormglass requests; with Open-Meteo a `surf_forecast` fetch uses 2 calls
+from its much larger keyless budget, and `fetch_point_data`/`find_tide_stations`
+are unavailable. See [docs/quota.md](docs/quota.md).
+
 Typical flow: `list_spots` → `surf_forecast` → `tide_extremes` or `astronomy` when
 time of day matters. For a new beach: `find_spot` → confirm → `describe_spot` →
 `save_spot` → `surf_forecast`.
@@ -70,7 +74,9 @@ uv tool install surf-pal
 package on first use. The server speaks MCP over stdio, so running it in a terminal
 waits for a client instead of printing anything - that is expected.
 
-You need a free key from <https://stormglass.io> (10 requests/day).
+Either bring a free [Stormglass](https://stormglass.io) key (10 requests/day), or
+set `SURF_PAL_PROVIDER=openmeteo` to use keyless Open-Meteo (10,000 calls/day,
+7-day forecast horizon).
 
 To run from a clone instead (for development):
 
@@ -78,7 +84,7 @@ To run from a clone instead (for development):
 git clone https://github.com/matheusgalvao1/surf-pal
 cd surf-pal
 uv sync
-cp .env.example .env      # paste your key
+cp .env.example .env      # paste your Stormglass key, or set SURF_PAL_PROVIDER=openmeteo
 ```
 
 ## Connect
@@ -148,11 +154,14 @@ contract. In short: lint, format, test, and update the skill when behavior chang
 
 ## Data and attribution
 
-Forecast, tide and astronomy data come from [Stormglass](https://stormglass.io)
-and are subject to their terms. Beach names, coordinates and coastline geometry
-come from [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors,
-available under the ODbL; results shown by this server are derived from that data,
-and any display of them should credit "© OpenStreetMap contributors".
+Forecast, tide and astronomy data come from [Stormglass](https://stormglass.io) or
+[keyless Open-Meteo](https://open-meteo.com) depending on `SURF_PAL_PROVIDER`, and
+are subject to their terms and attribution requirements (Open-Meteo data is CC BY
+4.0; provide attribution when using it). Beach names, coordinates and coastline
+geometry come from [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors, available under the ODbL; results shown by this server are derived
+from that data, and any display of them should credit "© OpenStreetMap
+contributors".
 
 Code is MIT licensed (see [LICENSE](LICENSE)). `spots.json` is yours and is
 git-ignored.

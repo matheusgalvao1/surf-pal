@@ -3,7 +3,8 @@
 Two things make this worth more than a bare ``GET``:
 
 * **Errors are typed.** The agent gets "your key is invalid" or "daily quota
-  exceeded (10/10)" instead of a status code.
+  exceeded (10/10)" instead of a status code. The shared error types live in
+  :mod:`surf_pal.providers.base`.
 * **Responses are cached per process.** The free tier allows 10 requests/day, so
   asking again for the same window in the same session costs nothing.
 """
@@ -18,29 +19,22 @@ from typing import Any
 
 import httpx2 as httpx  # the httpx 2.x distribution ships under this name
 
+from .providers.base import (
+    ProviderAuthError,
+    ProviderError,
+    ProviderQuotaError,
+    ProviderRequestError,
+)
+
 DEFAULT_BASE_URL = "https://api.stormglass.io/v2"
 DEFAULT_CACHE_TTL = 900.0
 USER_AGENT = "surf-pal/0.1 (+mcp)"
 
-
-class StormglassError(Exception):
-    """Base class for failures surfaced to the agent."""
-
-
-class StormglassAuthError(StormglassError):
-    """Missing or rejected API key."""
-
-
-class StormglassQuotaError(StormglassError):
-    """Daily request quota exhausted."""
-
-    def __init__(self, message: str, meta: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.meta = meta or {}
-
-
-class StormglassRequestError(StormglassError):
-    """The API could not process the request (bad parameters, upstream failure)."""
+#: Shared provider error names, kept as aliases for existing imports.
+StormglassError = ProviderError
+StormglassAuthError = ProviderAuthError
+StormglassQuotaError = ProviderQuotaError
+StormglassRequestError = ProviderRequestError
 
 
 def _cache_ttl_from_env() -> float:

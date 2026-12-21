@@ -16,6 +16,7 @@ def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("SURF_PAL_SPOTS_FILE", str(tmp_path / "spots.json"))
     for name in (
         "SURF_PAL_DEFAULT_SPOT",
+        "SURF_PAL_PROVIDER",
         "SURF_PAL_TIMEZONE",
         "SURF_PAL_UNITS",
         "SURF_PAL_SOURCE",

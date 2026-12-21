@@ -4,8 +4,10 @@
 
 * Python 3.11 or newer
 * [uv](https://docs.astral.sh/uv/)
-* A Stormglass API key ([free tier](https://stormglass.io): 10 requests/day, all
-  parameters, non-commercial)
+* One forecast provider:
+  * **Stormglass** ([free tier](https://stormglass.io): 10 requests/day, all
+    parameters, non-commercial), or
+  * **Open-Meteo** (keyless, free non-commercial tier: 10,000 calls/day).
 
 ## Install
 
@@ -15,10 +17,14 @@ uv sync
 cp .env.example .env
 ```
 
-Put the key in `.env`:
+Put the provider in `.env`:
 
 ```sh
+# Stormglass (default)
 STORMGLASS_API_KEY=your-key
+
+# ...or keyless Open-Meteo instead
+# SURF_PAL_PROVIDER=openmeteo
 ```
 
 `.env` is git-ignored and loaded from the process working directory or the project
@@ -31,8 +37,9 @@ uv run python -c "import surf_pal.server"   # tools import and register
 uv run pytest -q                            # full suite, no network
 ```
 
-Then call `check_api_key` from your client: it validates the key and reports
-today's quota at zero cost.
+Then call `check_api_key` from your client: with Stormglass it validates the key and
+reports today's quota at zero cost; with Open-Meteo it confirms the endpoint is
+reachable (no key is needed).
 
 ## Connect an MCP client
 
@@ -66,7 +73,8 @@ Notes:
   so `uv` on `PATH` may not resolve. `which uv` gives the path.
 * If your client names the server `surf-pal`, tools usually appear as
   `surf_pal_surf_forecast` or similar; some clients prefix, some don't.
-* Omit `STORMGLASS_API_KEY` from `env` if you prefer the project `.env`.
+* Omit `STORMGLASS_API_KEY` from `env` if you prefer the project `.env`, or set
+  `"SURF_PAL_PROVIDER": "openmeteo"` to run keyless with Open-Meteo.
 * To debug interactively, the MCP Inspector works with the same command:
   `npx @modelcontextprotocol/inspector uv run --directory /path/to/surf-pal surf-pal`.
 
@@ -74,10 +82,11 @@ Notes:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `STORMGLASS_API_KEY` | - | Required. |
+| `SURF_PAL_PROVIDER` | `stormglass` | Forecast provider: `stormglass` or `openmeteo`. |
+| `STORMGLASS_API_KEY` | - | Required when the provider is `stormglass`; ignored by Open-Meteo. |
 | `SURF_PAL_TIMEZONE` | `UTC` | IANA zone for `time_local` fields and for reading naive input times. |
 | `SURF_PAL_UNITS` | `metric` | `metric` (m, m/s, °C), `imperial` (ft, mph, °F), `surf` (ft, kn, °C). |
-| `SURF_PAL_SOURCE` | `all` | Models to request: `all` (plus spread), `sg`, or `sg,ecmwf`. |
+| `SURF_PAL_SOURCE` | `all` | Model selection. Stormglass: `all` (plus spread), `sg`, or `sg,ecmwf`. Open-Meteo: `all` (`best_match`) or one marine model id such as `ecmwf_wam`. |
 | `SURF_PAL_DEFAULT_SPOT` | none | Spot key or alias used when a tool is called without coordinates. |
 | `SURF_PAL_SPOTS_FILE` | see below | Saved spot list. |
 | `SURF_PAL_GEOCODER_URL` | `https://nominatim.openstreetmap.org` | Nominatim-compatible geocoder for `find_spot`/`describe_spot`. Keyless. |
@@ -91,20 +100,30 @@ Notes:
 Every tool also accepts `units` and `timezone` per call, which override the
 defaults.
 
-## API keys
+## API keys and providers
 
-**One key is required; everything else is keyless.**
+**Select one provider with `SURF_PAL_PROVIDER`. Stormglass needs a key; Open-Meteo
+is keyless.**
 
-| Service | Used for | Key? |
-| --- | --- | --- |
-| Stormglass | Forecasts, tide, astronomy, elevation | **Yes** - free tier, 10 requests/day |
-| Nominatim (OpenStreetMap) | `find_spot`, `describe_spot` name lookup | No |
-| Overpass / OSM map API | `describe_spot` coastline geometry | No |
+| Provider | Used for | Key? | Free limits | Horizon |
+| --- | --- | --- | --- | --- |
+| Stormglass (default) | Forecasts, station tides, astronomy, elevation, raw point data | **Yes** - free tier, 10 requests/day | 10/day, non-commercial | 15 days (360 h) |
+| Open-Meteo | Forecasts, modelled sea level, derived tide extremes, sunrise/sunset, elevation | No | 10,000 calls/day, 300k/month, non-commercial | 7 days (168 h) |
+| Nominatim (OpenStreetMap) | `find_spot`, `describe_spot` name lookup | No | fair use | - |
+| Overpass / OSM map API | `describe_spot` coastline geometry | No | fair use | - |
+
+Open-Meteo is the generous, no-key option: one `surf_forecast` fetch uses two
+calls (marine and weather), but 10,000 calls/day leaves plenty of room. It has no
+tide-station endpoints (`find_tide_stations`), no raw point passthrough
+(`fetch_point_data`), no moon phases, and its `tide_extremes` are derived from the
+modelled `sea_level_height_msl` series (`basis: "derived"`) - approximate near
+coasts. Stormglass remains the full-featured provider and the default.
 
 Stormglass keys are personal and per-request: the free tier meters *your* key, so
 each user brings their own. Quota is shared with any other app using the same key,
 and one `surf_forecast` call costs one request however many parameters or hours it
-asks for (see [quota.md](quota.md)).
+asks for (see [quota.md](quota.md)). Open-Meteo requires no key, so it is easy to
+share; use its customer endpoint or self-host for commercial use.
 
 The OpenStreetMap services have no account, but their fair-use policy asks for an
 identifying User-Agent, at most about one request per second, caching, and no bulk
@@ -204,9 +223,12 @@ silently guessing.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `STORMGLASS_API_KEY is not set` | Key missing from `env` and `.env`. |
+| `STORMGLASS_API_KEY is not set` | Provider is `stormglass` but the key is missing from `env` and `.env`; set the key or use `SURF_PAL_PROVIDER=openmeteo`. |
 | `Stormglass rejected the API key (HTTP 403)` | Key is wrong or has been rotated. Run `check_api_key`. |
-| `daily quota exhausted (10/10)` | Ten successful requests since 00:00 UTC. Wait for the reset (21:00 in UTC-3) or use a cached snapshot. |
+| `daily quota exhausted (10/10)` | Ten successful Stormglass requests since 00:00 UTC. Wait for the reset (21:00 in UTC-3) or use a cached snapshot. |
+| `Open-Meteo rate limit exceeded (HTTP 429)` | Too many Open-Meteo calls too quickly; wait and retry. |
+| `Unknown provider 'x'` | Set `SURF_PAL_PROVIDER` to `stormglass` or `openmeteo`. |
+| `... does not support tide stations` (or `raw point data`) | That tool is Stormglass-only; switch providers or use another tool. |
 | `Stormglass could not process the request` | A parameter name or coordinate the API rejects; the 422 detail is included. |
 | `No forecast hours matched...` | The window/interval combination filtered everything out; widen the window or use `interval_hours=1`. |
 | `SURF_PAL_DEFAULT_SPOT is set to 'x', but no such spot exists` | The variable doesn't match a spot key or alias. Fix the name or unset it. |

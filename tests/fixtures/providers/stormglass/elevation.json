@@ -1,0 +1,9 @@
+{
+  "data": {"elevation": -12.3},
+  "meta": {
+    "dailyQuota": 10,
+    "requestCount": 6,
+    "distance": 0.4,
+    "elevation": {"unit": "m", "source": "GEBCO"}
+  }
+}

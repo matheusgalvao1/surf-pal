@@ -1,12 +1,8 @@
-"""On-disk snapshots of full point forecasts.
+"""On-disk snapshots of canonical point forecasts.
 
-One Stormglass point request returns up to 15 days x every parameter x every model
-for a single credit, so Surf Pal fetches *maximally* - one wide window per spot -
-and answers every later question (a different window, a different interval, tide
-extremes, sea level) from the stored copy instead of spending another credit.
-
-Snapshots live as JSON files under the user cache directory, survive restarts, and
-are pruned after a week.
+Snapshots live as JSON files under the user cache directory, survive restarts,
+and are pruned after a week. Files are keyed by provider, coordinates and model
+selection; older schema versions are ignored rather than misread.
 """
 
 from __future__ import annotations
@@ -14,13 +10,15 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .providers.base import ForecastHour
 from .timeutil import parse_when
 
+SNAPSHOT_VERSION = 2
 SNAPSHOT_TTL_HOURS = 3.0
 SNAPSHOT_MAX_STALE_HOURS = 48.0
 SNAPSHOT_KEEP_DAYS = 7
@@ -47,22 +45,25 @@ def _slug(value: str) -> str:
 
 @dataclass
 class Snapshot:
-    """A raw ``/weather/point`` response for one coordinate and dataset."""
+    """A canonical forecast for one coordinate, provider and model selection."""
 
     lat: float
     lng: float
     source: str
     fetched_at: datetime
-    hours: list[dict[str, Any]]
+    hours: list[ForecastHour]
     meta: dict[str, Any]
+    provider: str = "stormglass"
+    models: list[str] = field(default_factory=list)
+    primary_model: str | None = None
 
     @property
     def starts_at(self) -> datetime | None:
-        return parse_when(self.hours[0]["time"]) if self.hours else None
+        return self.hours[0].time if self.hours else None
 
     @property
     def ends_at(self) -> datetime | None:
-        return parse_when(self.hours[-1]["time"]) if self.hours else None
+        return self.hours[-1].time if self.hours else None
 
     @property
     def span_hours(self) -> int:
@@ -78,7 +79,7 @@ class Snapshot:
     def covers(self, start: datetime, end: datetime) -> bool:
         """True when the stored hours span the requested window.
 
-        Stormglass returns whole hours inclusive, so an hour of slack keeps a
+        Providers return whole hours inclusive, so an hour of slack keeps a
         window that ends at, say, 23:00 usable.
         """
         first, last = self.starts_at, self.ends_at
@@ -88,39 +89,56 @@ class Snapshot:
 
     def to_json(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": SNAPSHOT_VERSION,
+            "provider": self.provider,
             "lat": self.lat,
             "lng": self.lng,
             "source": self.source,
             "fetched_at": self.fetched_at.astimezone(UTC).isoformat(),
+            "models": self.models,
+            "primary_model": self.primary_model,
             "meta": self.meta,
-            "hours": self.hours,
+            "hours": [hour.to_json() for hour in self.hours],
         }
 
     @classmethod
     def from_json(cls, raw: dict[str, Any]) -> Snapshot | None:
-        fetched_at = parse_when(raw.get("fetched_at"))
-        hours = raw.get("hours")
-        if fetched_at is None or not isinstance(hours, list) or not hours:
+        if raw.get("version") != SNAPSHOT_VERSION:
+            return None
+        try:
+            fetched_at = parse_when(raw.get("fetched_at"))
+        except ValueError:
+            return None
+        raw_hours = raw.get("hours")
+        if fetched_at is None or not isinstance(raw_hours, list) or not raw_hours:
             return None
         try:
             lat = float(raw["lat"])
             lng = float(raw["lng"])
         except (KeyError, TypeError, ValueError):
             return None
+        hours = [hour for item in raw_hours if (hour := ForecastHour.from_json(item)) is not None]
+        if not hours:
+            return None
         meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+        raw_models = raw.get("models")
+        models = [str(model) for model in raw_models] if isinstance(raw_models, list) else []
+        primary = raw.get("primary_model")
         return cls(
             lat=lat,
             lng=lng,
             source=str(raw.get("source") or "all"),
             fetched_at=fetched_at,
-            hours=[hour for hour in hours if isinstance(hour, dict)],
+            hours=hours,
             meta=meta,
+            provider=str(raw.get("provider") or "stormglass"),
+            models=models,
+            primary_model=primary if isinstance(primary, str) else None,
         )
 
 
 class SnapshotStore:
-    """Reads and writes snapshots under a directory (one file per point+source)."""
+    """Reads and writes snapshots under a directory (one file per point+provider+source)."""
 
     def __init__(self, directory: Path | None = None) -> None:
         self.directory = directory or cache_dir()
@@ -128,11 +146,13 @@ class SnapshotStore:
     def _stem(self, lat: float, lng: float) -> str:
         return f"point_{lat:.4f}_{lng:.4f}_"
 
-    def _path(self, lat: float, lng: float, source: str) -> Path:
-        return self.directory / f"{self._stem(lat, lng)}{_slug(source)}.json"
+    def _path(self, lat: float, lng: float, source: str, provider: str) -> Path:
+        return self.directory / (f"{self._stem(lat, lng)}{_slug(provider)}_{_slug(source)}.json")
 
-    def load(self, lat: float, lng: float, source: str) -> Snapshot | None:
-        path = self._path(lat, lng, source)
+    def load(
+        self, lat: float, lng: float, source: str, *, provider: str = "stormglass"
+    ) -> Snapshot | None:
+        path = self._path(lat, lng, source, provider)
         if not path.is_file():
             return None
         try:
@@ -142,7 +162,7 @@ class SnapshotStore:
 
     def save(self, snapshot: Snapshot) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        path = self._path(snapshot.lat, snapshot.lng, snapshot.source)
+        path = self._path(snapshot.lat, snapshot.lng, snapshot.source, snapshot.provider)
         tmp = path.with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps(snapshot.to_json()), encoding="utf-8")
@@ -159,24 +179,29 @@ class SnapshotStore:
         source: str | None,
         start: datetime,
         end: datetime,
+        *,
+        provider: str = "stormglass",
     ) -> Snapshot | None:
         """Newest snapshot covering the window, optionally from any dataset."""
         if source is None:
+            prefix = f"{self._stem(lat, lng)}{_slug(provider)}_"
             candidates = (
                 [
                     Snapshot.from_json(json.loads(path.read_text(encoding="utf-8")))
-                    for path in self.directory.glob(f"{self._stem(lat, lng)}*.json")
+                    for path in self.directory.glob(f"{prefix}*.json")
                 ]
                 if self.directory.is_dir()
                 else []
             )
         else:
-            candidates = [self.load(lat, lng, source)]
+            candidates = [self.load(lat, lng, source, provider=provider)]
 
         usable = [
             snapshot
             for snapshot in candidates
-            if snapshot is not None and snapshot.covers(start, end)
+            if snapshot is not None
+            and snapshot.provider == provider
+            and snapshot.covers(start, end)
         ]
         if not usable:
             return None
@@ -191,8 +216,9 @@ class SnapshotStore:
         end: datetime,
         *,
         max_age_hours: float,
+        provider: str = "stormglass",
     ) -> Snapshot | None:
-        snapshot = self.find(lat, lng, source, start, end)
+        snapshot = self.find(lat, lng, source, start, end, provider=provider)
         if snapshot is None or snapshot.age_hours() > max_age_hours:
             return None
         return snapshot
