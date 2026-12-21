@@ -13,7 +13,9 @@ surf_forecast(spot="itacoatiara")
 Any MCP-capable agent can use it over stdio. One wide forecast fetch per spot is
 cached on disk, so follow-up questions about the same break are free - with
 Stormglass that is 240 hours, every parameter and every model for one credit; with
-keyless Open-Meteo it is 168 hours using two calls from a 10,000/day free budget.
+keyless Open-Meteo it is 168 hours using two HTTP requests (marine + weather),
+which reserve three conservative local quota units (marine 2, weather 1) against
+the 10,000 calls/day upstream budget.
 
 ## Why not call the API directly
 

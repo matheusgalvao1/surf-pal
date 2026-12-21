@@ -703,6 +703,10 @@ class OpenMeteoProvider:
                     sea_level_m=sea.get("sea_level_height_msl"),
                 )
             )
+        if not any(
+            hour.wave_height_m is not None or hour.swell_height_m is not None for hour in hours
+        ):
+            raise ProviderRequestError("Open-Meteo returned no usable wave data.")
         label = selected or "best_match"
         return ForecastBundle(
             hours=hours,
@@ -801,27 +805,39 @@ class OpenMeteoProvider:
         sunrises = daily.get("sunrise") if isinstance(daily.get("sunrise"), list) else []
         sunsets = daily.get("sunset") if isinstance(daily.get("sunset"), list) else []
         wanted = set(requested_dates)
-        sunrises_by_day: dict[date, datetime] = {}
-        sunsets_by_day: dict[date, datetime] = {}
+        sunrises_by_day: dict[date, tuple[datetime, int]] = {}
+        sunsets_by_day: dict[date, tuple[datetime, int]] = {}
+        row_daylight: dict[int, float] = {}
         for index in range(len(times)):
             # Assign each event by its own calendar date in the caller's output
             # timezone; sunrise and sunset can land on different output dates.
             sunrise = _parse_timestamp(sunrises[index]) if index < len(sunrises) else None
             sunset = _parse_timestamp(sunsets[index]) if index < len(sunsets) else None
+            if sunrise is not None and sunset is not None and sunset > sunrise:
+                row_daylight[index] = round((sunset - sunrise).total_seconds() / 3600.0, 1)
             if sunrise is not None:
                 day = sunrise.astimezone(output_tz).date()
                 if day in wanted and day not in sunrises_by_day:
-                    sunrises_by_day[day] = sunrise
+                    sunrises_by_day[day] = (sunrise, index)
             if sunset is not None:
                 day = sunset.astimezone(output_tz).date()
                 if day in wanted and day not in sunsets_by_day:
-                    sunsets_by_day[day] = sunset
+                    sunsets_by_day[day] = (sunset, index)
         days: list[AstronomyDay] = []
         for local_day in requested_dates:
-            sunrise = sunrises_by_day.get(local_day)
-            sunset = sunsets_by_day.get(local_day)
-            if sunrise is None and sunset is None:
+            sunrise_entry = sunrises_by_day.get(local_day)
+            sunset_entry = sunsets_by_day.get(local_day)
+            if sunrise_entry is None and sunset_entry is None:
                 continue
+            sunrise = sunrise_entry[0] if sunrise_entry is not None else None
+            sunset = sunset_entry[0] if sunset_entry is not None else None
+            daylight = None
+            if (
+                sunrise_entry is not None
+                and sunset_entry is not None
+                and sunrise_entry[1] == sunset_entry[1]
+            ):
+                daylight = row_daylight.get(sunrise_entry[1])
             day_time = datetime(
                 local_day.year,
                 local_day.month,
@@ -834,6 +850,8 @@ class OpenMeteoProvider:
                     time=day_time,
                     sunrise=sunrise,
                     sunset=sunset,
+                    daylight_hours=daylight,
+                    daylight_known=True,
                 )
             )
         return days

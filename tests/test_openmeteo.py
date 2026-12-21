@@ -568,6 +568,7 @@ async def test_astronomy_sydney_today_excludes_preceding_local_day(
     assert [row["date"] for row in rows] == ["2026-12-21"]
     assert rows[0]["day"] == "Mon 21 Dec"
     assert rows[0]["sunrise"].startswith("2026-12-21T05:40+11:00")
+    assert rows[0]["daylight_hours"] == 13.5
 
 
 async def test_astronomy_days_across_dst_transition(
@@ -1157,3 +1158,7 @@ async def test_astronomy_events_assigned_by_own_output_date_across_zones(
     assert rows[0]["sunset"] == "2026-12-21T00:10-08:00"
     assert rows[1]["sunrise"] == "2026-12-22T10:40-08:00"
     assert rows[1]["sunset"] == "2026-12-22T00:10-08:00"
+    # The displayed sunrise and sunset come from different solar pairs, so the
+    # formatter must not subtract them into a negative daylight duration.
+    assert rows[0]["daylight_hours"] is None
+    assert rows[1]["daylight_hours"] is None

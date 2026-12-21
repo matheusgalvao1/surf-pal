@@ -2,14 +2,16 @@
 
 Costs depend on the configured provider (`SURF_PAL_PROVIDER`).
 
-| Provider | Free tier | Forecast fetch cost | Horizon |
+| Provider | Free tier (upstream) | Forecast fetch | Horizon |
 | --- | --- | --- | --- |
-| Stormglass (default) | **10 requests/day**, key required, non-commercial | 1 request | 15 days (360 h) |
-| Open-Meteo | **10,000 calls/day** (300k/month), keyless, non-commercial | 2 calls (marine + weather) | 7 days (168 h) |
+| Stormglass (default) | **10 requests/day**, key required, non-commercial | 1 HTTP request = 1 credit | 15 days (360 h) |
+| Open-Meteo | **10,000 calls/day** (300k/month), keyless, non-commercial | 2 HTTP requests; normally **3 local quota units** (marine 2 + weather 1) | 7 days (168 h) |
 
 Both cache snapshots on disk, so follow-up questions about the same break are
 free. The rest of the Stormglass numbers below explain why 10/day goes a long way;
 Open-Meteo swaps the quota math for a much larger call budget and a shorter horizon.
+Open-Meteo's upstream variable-weighted call accounting is separate from Surf Pal's
+conservative local quota units; both are described below.
 
 ## Stormglass costs
 
@@ -29,18 +31,30 @@ Because the price does not depend on the window, fetching **wide** is free.
 
 ### Open-Meteo costs
 
-Open-Meteo is keyless and returns its marine and weather data from two endpoints,
-so each `surf_forecast` fetch counts as **2 calls** against the 10,000/day free
-limit. `tide_extremes`, `tide_sea_level`, `astronomy` and `get_elevation` cost one
-call each. `find_tide_stations` and `fetch_point_data` are Stormglass-only and
-return a clear unsupported error. Open-Meteo does not return a daily quota block
-(`quota: null`); `check_api_key` is a free reachability check.
+Open-Meteo is keyless and returns marine and weather data from two endpoints, so a
+normal `surf_forecast` fetch makes **2 HTTP requests** (marine + weather). Upstream
+Open-Meteo counts API calls with fractional weighting when a request has more than
+10 variables or spans more than two weeks; the marine request asks 12 variables
+(about 1.2 upstream calls) and the 6-variable weather request about 1, so the
+upstream total is roughly 2.2 calls for that fetch.
+
+Surf Pal's local budget charges conservative whole **quota units** instead: marine
+12 variables reserves **2 units**, weather reserves **1**, and a normal forecast
+reserves **3 local units**. Retries reserve the same request's units again.
+`SURF_PAL_DAILY_CALL_BUDGET` defaults to **9000 local units** and persists in
+`<SURF_PAL_CACHE_DIR>/openmeteo_budget.sqlite3`, leaving margin under the upstream
+10,000 calls/day limit. `tide_extremes`, `tide_sea_level`, `astronomy` and
+`get_elevation` are one HTTP request and normally one local unit each (long date
+spans may reserve more). `find_tide_stations` and `fetch_point_data` are
+Stormglass-only and return a clear unsupported error. Open-Meteo does not return a
+daily quota block (`quota: null`); `check_api_key` is a free reachability check.
 
 ## How the server spends it
 
 1. `surf_forecast` fetches **240 hours** of all 17 surf parameters from **every
    model**, for one credit, even if you asked about one morning. With Open-Meteo it
-   fetches the provider's 168-hour horizon using two calls.
+   fetches the provider's 168-hour horizon using two HTTP requests (three local
+   quota units).
 2. The normalised response is stored on disk (`~/.cache/surf-pal`) as a snapshot per
    spot, provider and source.
 3. Every later call about that spot - another day, another window, hourly instead
@@ -60,7 +74,8 @@ Every forecast reply states its own cost:
 ```
 
 `requests_used` is `0` when nothing was fetched, `1` for a Stormglass fetch, and
-`2` for an Open-Meteo forecast fetch.
+`2` for an Open-Meteo forecast fetch (HTTP requests; the local Open-Meteo budget
+reserves 3 units for that fetch).
 
 ## Other disk caches
 
@@ -122,11 +137,12 @@ Only `surf_forecast` reads the forecast snapshot. It answers from disk when
 3. it was fetched less than 3 hours ago (`SURF_PAL_SNAPSHOT_TTL`),
 4. `refresh` is not set (or is disabled by `SURF_PAL_ALLOW_REFRESH=0`).
 
-Otherwise the call fetches: 1 Stormglass credit, or 2 Open-Meteo calls. The 3 hours
-are measured from the **fetch**, not from your last question, so asking every hour
-does not postpone the refresh.
+Otherwise the call fetches: 1 Stormglass credit, or 2 Open-Meteo HTTP requests
+(which reserve 3 local quota units: marine 2 + weather 1). The 3 hours are measured
+from the **fetch**, not from your last question, so asking every hour does not
+postpone the refresh.
 
-| You ask | Cost (Stormglass / Open-Meteo) |
+| You ask | Cost (Stormglass credits / Open-Meteo HTTP requests) |
 | --- | --- |
 | Another hour, day or interval inside the stored horizon | 0 / 0 |
 | The same spot after a 4-hour gap | 1 / 2 |
@@ -134,6 +150,9 @@ does not postpone the refresh.
 | The same place with a different `source` | 1 / 2 |
 | A coordinate ~15 m away | 1 / 2 - it is a different file |
 | `refresh=true` | 1 / 2 (0 if the host disabled refresh) |
+
+Open-Meteo cells in this table count HTTP requests; every Open-Meteo forecast fetch
+reserves 3 local quota units (marine 2 + weather 1) from the daily budget.
 
 `tide_extremes`, `tide_sea_level`, `astronomy` and `get_elevation` cost one
 request on a cache miss, however recent the forecast snapshot is; the first three

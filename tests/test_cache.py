@@ -771,6 +771,18 @@ async def test_invalid_200_forecast_payload_does_not_replace_stale_snapshot(
                         }
                     },
                 )
+            if mode[0] == "overlap":
+                # Valid marine response overall, but at the only timestamp shared
+                # with weather the wave height is null.
+                return httpx.Response(
+                    200,
+                    json={
+                        "hourly": {
+                            "time": [1796691600, 1796695200],
+                            "wave_height": [None, 1.5],
+                        }
+                    },
+                )
             # Invalid 200: not JSON at all.
             return httpx.Response(200, text="<html>bad gateway</html>")
         return httpx.Response(200, json=_fixture("weather_forecast"))
@@ -813,6 +825,18 @@ async def test_invalid_200_forecast_payload_does_not_replace_stale_snapshot(
     after2 = store.load(-22.97, -43.03, "all", provider="openmeteo")
     assert after2 is not None
     assert after2.fetched_at == original_file.fetched_at
+
+    # A weather-only intersection with no usable wave data must also keep stale.
+    mode[0] = "overlap"
+    third = await server.mcp.call_tool("surf_forecast", args)
+    third_payload = third.structured_content
+    assert third_payload is not None
+    assert third_payload["data"]["stale"] is True
+    assert third_payload["data"]["requests_used"] == 0
+    after3 = store.load(-22.97, -43.03, "all", provider="openmeteo")
+    assert after3 is not None
+    assert after3.fetched_at == original_file.fetched_at
+    assert [hour.time for hour in after3.hours] == [hour.time for hour in original_file.hours]
 
 
 async def test_corrupt_cache_bytes_are_treated_as_miss_and_replaced(

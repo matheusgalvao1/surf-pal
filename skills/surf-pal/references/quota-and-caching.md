@@ -5,10 +5,10 @@ forecast is not current.
 
 ## Provider budgets
 
-| Provider | Free budget | Forecast fetch | Horizon |
+| Provider | Free budget (upstream) | Forecast fetch | Horizon |
 | --- | --- | --- | --- |
-| Stormglass (default) | 10 requests/day, key required | 1 request | 240 h fetched (360 h max) |
-| Open-Meteo | 10,000 calls/day (300k/month), keyless | 2 calls (marine + weather) | 168 h |
+| Stormglass (default) | 10 requests/day, key required | 1 HTTP request | 240 h fetched (360 h max) |
+| Open-Meteo | 10,000 calls/day (300k/month), keyless | 2 HTTP requests; normally 3 local quota units (marine 2 + weather 1) | 168 h |
 
 Both use the same 3-hour snapshot TTL and 48-hour stale fallback. Open-Meteo has
 no API quota block (`quota: null`), is rate-limited, and can be capped by the

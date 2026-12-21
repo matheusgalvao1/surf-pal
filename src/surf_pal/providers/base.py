@@ -391,6 +391,11 @@ class AstronomyDay:
     moon_illumination: float | None = None
     moon_phase_current: str | None = None
     moon_phase_closest: str | None = None
+    #: Daylight hours from the original provider solar pair, when known.
+    daylight_hours: float | None = None
+    #: True when the provider explicitly resolved the solar pair (None then means
+    #: the displayed sunrise/sunset are not a pair, not "compute from timestamps").
+    daylight_known: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -408,6 +413,8 @@ class AstronomyDay:
             "moon_illumination": self.moon_illumination,
             "moon_phase_current": self.moon_phase_current,
             "moon_phase_closest": self.moon_phase_closest,
+            "daylight_hours": self.daylight_hours,
+            "daylight_known": self.daylight_known,
         }
 
     @classmethod
@@ -436,6 +443,8 @@ class AstronomyDay:
             moon_phase_closest=raw.get("moon_phase_closest")
             if isinstance(raw.get("moon_phase_closest"), str)
             else None,
+            daylight_hours=_number(raw.get("daylight_hours")),
+            daylight_known=raw.get("daylight_known") is True,
         )
 
 
