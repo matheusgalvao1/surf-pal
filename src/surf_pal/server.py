@@ -83,13 +83,13 @@ from .providers.base import (
 from .providers.registry import create_provider
 from .store import SNAPSHOT_MAX_STALE_HOURS, SNAPSHOT_TTL_HOURS, Snapshot, SnapshotStore
 from .timeutil import (
-    add_calendar_days,
     clamp_window,
     local_iso,
     local_label,
     now_utc,
     parse_when,
     resolve_timezone,
+    start_of_local_day,
     timezone_for_coords,
 )
 from .units import (
@@ -1014,11 +1014,14 @@ async def astronomy(
     tz = _resolve_tz(timezone, lat, lng)
     start_dt = parse_when(start, default=now_utc(), tz=tz)
     assert start_dt is not None
-    end_dt = add_calendar_days(start_dt, max(1, days), tz)
+    first_date = start_dt.astimezone(tz).date()
+    last_date = first_date + timedelta(days=max(1, days) - 1)
+    query_start = start_of_local_day(first_date, tz)
+    query_end = start_of_local_day(last_date + timedelta(days=1), tz)
     provider = get_provider()
     _require_capability(provider, Capability.ASTRONOMY, "astronomy")
 
-    days_outcome = await _cached_astronomy(provider, lat, lng, start_dt, end_dt, str(tz))
+    days_outcome = await _cached_astronomy(provider, lat, lng, query_start, query_end, str(tz))
     days = days_outcome.value
     rows = [astronomy_day_dict(day, tz) for day in days]
 
