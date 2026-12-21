@@ -298,9 +298,12 @@ def astronomy_day_dict(day: AstronomyDay, tz: ZoneInfo) -> dict[str, Any]:
     def local(value: datetime | None) -> str | None:
         return local_iso(value, tz) if value else None
 
-    daylight = None
-    if day.sunrise and day.sunset:
+    if day.daylight_known:
+        daylight = None if day.daylight_hours is None else round(day.daylight_hours, 1)
+    elif day.sunrise and day.sunset:
         daylight = round((day.sunset - day.sunrise).total_seconds() / 3600.0, 1)
+    else:
+        daylight = None
 
     return {
         "date": local_date(day.time, tz),
