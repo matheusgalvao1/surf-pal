@@ -16,6 +16,7 @@ classifiers = [
 dependencies = [
     "mcp>=2.3.0",
     "httpx2>=2.10.0",
+    "timezonefinder>=9.0.0",
 ]
 
 [project.urls]

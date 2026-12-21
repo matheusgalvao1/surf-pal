@@ -70,8 +70,9 @@ stop; do not estimate conditions from memory.
 
 ## Time and units
 
-* Naive times (`2026-12-12T06:00`) are read in the tool's `timezone`. If the user
-  is somewhere else, pass `timezone` explicitly.
+* Naive times (`2026-12-12T06:00`) are read in the tool's `timezone`, which
+  defaults to the resolved spot's IANA timezone (inferred from coordinates), then
+  `SURF_PAL_TIMEZONE`. If the user is somewhere else, pass `timezone` explicitly.
 * `today` and `tomorrow` also depend on that timezone. Near midnight, confirm which
   day they mean.
 * `units` is `metric` (m, m/s, °C), `imperial` (ft, mph, °F) or `surf` (ft, knots,

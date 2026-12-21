@@ -84,11 +84,12 @@ Notes:
 | --- | --- | --- |
 | `SURF_PAL_PROVIDER` | `stormglass` | Forecast provider: `stormglass` or `openmeteo`. |
 | `STORMGLASS_API_KEY` | - | Required when the provider is `stormglass`; ignored by Open-Meteo. |
-| `SURF_PAL_TIMEZONE` | `UTC` | IANA zone for `time_local` fields and for reading naive input times. |
+| `SURF_PAL_TIMEZONE` | `UTC` | Fallback IANA zone when a spot's coordinates cannot be resolved to one; explicit per-call `timezone` still wins. |
 | `SURF_PAL_UNITS` | `metric` | `metric` (m, m/s, °C), `imperial` (ft, mph, °F), `surf` (ft, kn, °C). |
 | `SURF_PAL_SOURCE` | `all` | Model selection. Stormglass: `all` (plus spread), `sg`, or `sg,ecmwf`. Open-Meteo: `all` (`best_match`) or one marine model id such as `ecmwf_wam`. |
-| `SURF_PAL_DEFAULT_SPOT` | none | Spot key or alias used when a tool is called without coordinates. |
-| `SURF_PAL_SPOTS_FILE` | see below | Saved spot list. |
+| `SURF_PAL_DEFAULT_SPOT` | none | Legacy default spot key/alias used when a tool is called without coordinates and no `profile_id` is supplied. |
+| `SURF_PAL_SPOTS_FILE` | see below | Legacy saved spot list path (used when no `profile_id` is supplied). |
+| `SURF_PAL_PROFILES_DIR` | none | Root directory for per-profile spots: `<dir>/<profile_id>/spots.json`. Required when a tool call includes `profile_id`. |
 | `SURF_PAL_GEOCODER_URL` | `https://nominatim.openstreetmap.org` | Nominatim-compatible geocoder for `find_spot`/`describe_spot`. Keyless. |
 | `SURF_PAL_CONTACT_EMAIL` | none | Optional contact appended to the OSM User-Agent. |
 | `SURF_PAL_DISABLE_GEOCODER` | off | `1` makes name lookup and coastline derivation fully offline. |
@@ -140,6 +141,26 @@ spots still resolve, and tools still accept `lat`/`lng`.
 A spot name unlocks break-relative judgement: offshore wind, swell alignment and a
 sensible ideal size. Without it you still get waves, periods, directions and a
 wind-speed-based score.
+
+### Per-profile storage for hosted bots
+
+Every MCP tool accepts an optional internal `profile_id` string (numeric, 1-20
+digits — e.g. a Telegram user id). Hosts inject it outside model control so each
+user's spots and default break stay isolated:
+
+* With `profile_id`: spots are read and written at
+  `<SURF_PAL_PROFILES_DIR>/<profile_id>/spots.json`.
+* Without `profile_id`: legacy behavior is unchanged
+  (`SURF_PAL_SPOTS_FILE`, `~/.config/surf-pal/spots.json`, then `./spots.json`).
+* A profile uses only its own file default; `SURF_PAL_DEFAULT_SPOT` and other
+  profiles never leak into it.
+* Invalid ids and path traversal attempts are rejected with a clear error.
+
+Timezones are inferred offline from the resolved spot or coordinate (IANA zone),
+so `America/Sao_Paulo` for Bombinhas and `Europe/Lisbon` for Lisbon. Relative
+windows such as `today`/`tomorrow` are read in that zone. If detection fails, the
+server falls back to `SURF_PAL_TIMEZONE` (default `UTC`). An explicit `timezone`
+argument always wins.
 
 ```sh
 cp spots.example.json spots.json
@@ -229,6 +250,9 @@ silently guessing.
 | `Open-Meteo rate limit exceeded (HTTP 429)` | Too many Open-Meteo calls too quickly; wait and retry. |
 | `Unknown provider 'x'` | Set `SURF_PAL_PROVIDER` to `stormglass` or `openmeteo`. |
 | `... does not support tide stations` (or `raw point data`) | That tool is Stormglass-only; switch providers or use another tool. |
+| `Invalid profile_id` | Host supplied a non-numeric or malformed id; expected 1-20 digits. |
+| `SURF_PAL_PROFILES_DIR is not set` | A tool was called with `profile_id`; configure the profiles root directory. |
+| `Default spot 'x' for this profile does not exist` | The profile's own `spots.json` default points at a missing key; fix or unset it. |
 | `Stormglass could not process the request` | A parameter name or coordinate the API rejects; the 422 detail is included. |
 | `No forecast hours matched...` | The window/interval combination filtered everything out; widen the window or use `interval_hours=1`. |
 | `SURF_PAL_DEFAULT_SPOT is set to 'x', but no such spot exists` | The variable doesn't match a spot key or alias. Fix the name or unset it. |

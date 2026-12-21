@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _RELATIVE = re.compile(r"^\+(?P<amount>\d+)\s*(?P<unit>[hdwm])$", re.IGNORECASE)
@@ -120,3 +122,28 @@ def resolve_timezone(name: str | None) -> ZoneInfo:
             f"Unknown timezone '{name}'. Use an IANA name such as "
             "'America/Sao_Paulo', 'Europe/Lisbon' or 'UTC'."
         ) from None
+
+
+_finder: Any = None
+
+
+@lru_cache(maxsize=512)
+def timezone_for_coords(lat: float, lng: float) -> ZoneInfo | None:
+    """Offline IANA timezone at a coordinate, or None when it cannot be resolved."""
+    global _finder
+    try:
+        from timezonefinder import TimezoneFinder
+    except ImportError:  # pragma: no cover - dependency is declared
+        return None
+    if _finder is None:
+        _finder = TimezoneFinder()
+    try:
+        name = _finder.timezone_at(lat=lat, lng=lng)
+    except (TypeError, ValueError):
+        return None
+    if not name:
+        return None
+    try:
+        return resolve_timezone(str(name))
+    except ValueError:
+        return None

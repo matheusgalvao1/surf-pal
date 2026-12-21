@@ -897,6 +897,7 @@ async def test_tide_sea_level_tracks_trend(api: list[httpx.Request]) -> None:
             "start": "2026-12-08T00:00",
             "end": "2026-12-08T02:00",
             "units": "metric",
+            "timezone": "UTC",
         },
     )
     payload = result.structured_content

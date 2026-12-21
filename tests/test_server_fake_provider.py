@@ -132,6 +132,7 @@ async def test_other_tools_render_canonical_provider_data(fake: FakeProvider) ->
             "lng": -43.03,
             "start": "2026-12-08T00:00",
             "end": "2026-12-08T02:00",
+            "timezone": "UTC",
         },
     )
     levels_payload = levels.structured_content
@@ -176,6 +177,7 @@ async def test_other_tools_render_canonical_provider_data(fake: FakeProvider) ->
             "start": "2026-12-08T00:00",
             "end": "2026-12-08T02:00",
             "interval_hours": 1,
+            "timezone": "UTC",
         },
     )
     raw_payload = raw.structured_content

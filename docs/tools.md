@@ -17,8 +17,17 @@ when one covers the window (see [quota.md](quota.md)).
 * **Quota** appears as `quota: {daily, used, remaining}` from Stormglass's `meta`,
   or `quota: null` when that provider does not report a daily quota (Open-Meteo)
   or the call answered from cache.
-* **Location is optional.** Omit `spot` and `lat`/`lng` and the server uses
-  `SURF_PAL_DEFAULT_SPOT`; if that isn't configured, it asks for coordinates.
+* **Timezone** defaults to the resolved spot's IANA zone (offline lookup from its
+  coordinates), then `SURF_PAL_TIMEZONE`, then `UTC`. Relative words (`today`,
+  `tomorrow`) and naive timestamps use that zone; an explicit `timezone` argument
+  still wins.
+* **Profiles** every tool accepts an optional internal `profile_id` (numeric
+  string, 1-20 digits). When supplied, spots live under
+  `<SURF_PAL_PROFILES_DIR>/<profile_id>/spots.json` and stay isolated from other
+  profiles. Hosts inject it; leave it unset for legacy single-user storage.
+* **Location is optional.** Omit `spot` and `lat`/`lng` and the server uses the
+  profile's default spot (or `SURF_PAL_DEFAULT_SPOT` in legacy mode); if that isn't
+  configured, it asks for coordinates.
 
 ---
 

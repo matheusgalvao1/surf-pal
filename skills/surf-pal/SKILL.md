@@ -117,7 +117,8 @@ question about the same break is free:
 
 - A place name can match a neighbourhood or a street. Prefer the beach candidate,
   and if both appear, show the user the difference instead of choosing silently.
-- "Today" and "tomorrow" are read in the server's timezone. If the user is
+- "Today" and "tomorrow" are read in the resolved spot timezone (offline, from its
+  coordinates), falling back to the server's `SURF_PAL_TIMEZONE`. If the user is
   elsewhere, pass `timezone` explicitly.
 - Do not rebuild the forecast from `fetch_point_data`; it is for extra parameters,
   not a second opinion on waves.
