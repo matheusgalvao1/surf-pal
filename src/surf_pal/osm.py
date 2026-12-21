@@ -11,6 +11,7 @@ caller is expected to treat the result as a proposal, not a fact.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import time
 import unicodedata
@@ -434,7 +435,9 @@ class OsmClient:
                 raise OsmError("Geocoder returned an unexpected response.")
             return [place for item in payload if (place := _place_from(item)) is not None]
 
-        key = cache_key("search", url, " ".join(query.strip().lower().split()), limit)
+        normalized = " ".join(query.strip().lower().split())
+        query_digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        key = cache_key("search", url, query_digest, limit)
         return await self._cached(
             key,
             fetch,

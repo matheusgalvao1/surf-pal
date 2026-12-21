@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -686,7 +687,8 @@ async def test_search_does_not_mutate_cached_first_query_results() -> None:
     client = OsmClient(transport=httpx.MockTransport(handler), min_interval=0.0, cache_ttl=60)
     results = await client.search("Mariscal", limit=5)
     assert any(place.kind.endswith("beach") for place in results)
-    cached_key = cache_key("search", geocoder_url(), "mariscal", 5)
+    query_digest = hashlib.sha256(b"mariscal").hexdigest()
+    cached_key = cache_key("search", geocoder_url(), query_digest, 5)
     cached_list = client._cache[cached_key][1]
     assert len(cached_list) == 1
 
@@ -759,10 +761,21 @@ async def test_invalid_200_forecast_payload_does_not_replace_stale_snapshot(
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/marine"):
+            if mode[0] == "timestamps":
+                return httpx.Response(
+                    200,
+                    json={
+                        "hourly": {
+                            "time": ["not-a-timestamp"],
+                            "wave_height": [1.5],
+                        }
+                    },
+                )
             # Invalid 200: not JSON at all.
             return httpx.Response(200, text="<html>bad gateway</html>")
         return httpx.Response(200, json=_fixture("weather_forecast"))
 
+    mode = ["text"]
     client = OpenMeteoClient(
         transport=httpx.MockTransport(handler),
         cache_ttl=0,
@@ -771,18 +784,16 @@ async def test_invalid_200_forecast_payload_does_not_replace_stale_snapshot(
         cooldown_seconds=0,
     )
     monkeypatch.setattr(server, "_provider", OpenMeteoProvider(client))
-    result = await server.mcp.call_tool(
-        "surf_forecast",
-        {
-            "lat": -22.97,
-            "lng": -43.03,
-            "start": "2026-12-08T00:00",
-            "end": "2026-12-08T06:00",
-            "interval_hours": 1,
-            "timezone": "UTC",
-            "units": "metric",
-        },
-    )
+    args = {
+        "lat": -22.97,
+        "lng": -43.03,
+        "start": "2026-12-08T00:00",
+        "end": "2026-12-08T06:00",
+        "interval_hours": 1,
+        "timezone": "UTC",
+        "units": "metric",
+    }
+    result = await server.mcp.call_tool("surf_forecast", args)
     payload = result.structured_content
     assert payload is not None
     assert payload["data"]["stale"] is True
@@ -791,3 +802,63 @@ async def test_invalid_200_forecast_payload_does_not_replace_stale_snapshot(
     assert after is not None
     assert after.fetched_at == original_file.fetched_at
     assert [hour.time for hour in after.hours] == [hour.time for hour in original_file.hours]
+
+    # Malformed timestamps in an otherwise numeric 200 must also fall back to stale.
+    mode[0] = "timestamps"
+    second = await server.mcp.call_tool("surf_forecast", {**args, "start": "2026-12-08T00:00"})
+    second_payload = second.structured_content
+    assert second_payload is not None
+    assert second_payload["data"]["stale"] is True
+    assert second_payload["data"]["requests_used"] == 0
+    after2 = store.load(-22.97, -43.03, "all", provider="openmeteo")
+    assert after2 is not None
+    assert after2.fetched_at == original_file.fetched_at
+
+
+async def test_corrupt_cache_bytes_are_treated_as_miss_and_replaced(
+    tmp_path: Path,
+) -> None:
+    store = DiskCache("corrupt", directory=tmp_path)
+    path = store.path("key")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe\x00not-utf8")
+    assert store.load("key") is None
+
+    calls = 0
+
+    async def fetch() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"value": 7}
+
+    result = await cached_call_with_meta(
+        store,
+        "key",
+        ttl_hours=1,
+        max_stale_hours=2,
+        fetch=fetch,
+        decode=lambda data: data,
+    )
+    assert result.value == {"value": 7}
+    assert calls == 1
+    replaced = store.load("key")
+    assert replaced is not None
+    assert replaced.data == {"value": 7}
+
+
+async def test_search_query_phrases_are_not_persisted_in_cache() -> None:
+    phrase = "my private secret beach phrase"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[_nominatim_beach()])
+
+    client = OsmClient(transport=httpx.MockTransport(handler), min_interval=0.0, cache_ttl=0)
+    await client.search(phrase)
+    files = list((cache_dir() / "osm").glob("*.json"))
+    assert files
+    for path in files:
+        assert phrase not in path.name
+        content = path.read_text(encoding="utf-8")
+        assert phrase not in content
+        payload = json.loads(content)
+        assert "key" not in payload

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable
@@ -99,7 +100,10 @@ def _parse_timestamp(value: Any) -> datetime | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), UTC)
+        try:
+            return datetime.fromtimestamp(float(value), UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(value, str):
         try:
             return parse_when(value)
@@ -164,6 +168,8 @@ def _hourly_validator(
         times = hourly.get("time")
         if not isinstance(times, list) or not times:
             return False
+        if not all(_parse_timestamp(value) is not None for value in times):
+            return False
         for field in required:
             values = hourly.get(field)
             if not isinstance(values, list) or len(values) != len(times):
@@ -178,9 +184,23 @@ def _hourly_validator(
 
 
 _validate_marine_forecast = _hourly_validator(("wave_height",), ("wave_height",))
-_validate_weather_forecast = _hourly_validator(("wind_speed_10m", "temperature_2m"))
-_validate_check = _hourly_validator(("temperature_2m",))
+_validate_weather_forecast = _hourly_validator(
+    ("wind_speed_10m", "temperature_2m"), ("wind_speed_10m", "temperature_2m")
+)
+_validate_check = _hourly_validator(("temperature_2m",), ("temperature_2m",))
 _validate_sea_level = _hourly_validator(("sea_level_height_msl",), ("sea_level_height_msl",))
+
+
+def _quota_units(variable_count: int, start_date: date, end_date: date) -> int:
+    """Conservative Open-Meteo call units for one outbound request.
+
+    Open-Meteo counts requests with more than 10 variables or more than two
+    weeks fractionally; charge whole units so a local budget cannot undercount.
+    """
+    span_days = max(1, (end_date - start_date).days + 1)
+    variable_units = max(1, math.ceil(variable_count / 10))
+    day_units = max(1, math.ceil(span_days / 14))
+    return variable_units * day_units
 
 
 def _validate_astronomy(payload: dict[str, Any]) -> bool:
@@ -258,7 +278,7 @@ class OpenMeteoClient:
             self._http = httpx.AsyncClient(
                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
                 timeout=httpx.Timeout(25.0, connect=10.0),
-                follow_redirects=True,
+                follow_redirects=False,
                 transport=self._transport,
             )
         return self._http
@@ -279,6 +299,7 @@ class OpenMeteoClient:
         *,
         use_cache: bool = True,
         validate: Callable[[dict[str, Any]], bool] | None = None,
+        quota_units: int = 1,
     ) -> dict[str, Any]:
         query = _clean_params(params)
         cache_key = f"{base_url}{path}?" + json.dumps(query, sort_keys=True, default=str)
@@ -289,7 +310,7 @@ class OpenMeteoClient:
                     return copy.deepcopy(hit[1])
                 self._cache.pop(cache_key, None)
 
-        data = await self._request(f"{base_url}{path}", query, validate)
+        data = await self._request(f"{base_url}{path}", query, validate, quota_units)
         if use_cache and self.cache_ttl > 0:
             if cache_key not in self._cache and len(self._cache) >= self.max_cache_entries:
                 self._cache.pop(next(iter(self._cache)), None)
@@ -402,6 +423,7 @@ class OpenMeteoClient:
         url: str,
         params: dict[str, Any],
         validate: Callable[[dict[str, Any]], bool] | None = None,
+        quota_units: int = 1,
     ) -> dict[str, Any]:
         own_generation: int | None = None
         last_error: ProviderError | None = None
@@ -410,7 +432,7 @@ class OpenMeteoClient:
             own_generation = None
             if self._budget is not None:
                 try:
-                    self._budget.reserve()
+                    self._budget.reserve(quota_units)
                 except ProviderQuotaError:
                     self._finish_probe(is_probe)
                     raise
@@ -620,20 +642,33 @@ class OpenMeteoProvider:
             "/marine",
             marine_params,
             validate=_validate_marine_forecast,
+            quota_units=_quota_units(
+                len(MARINE_HOURLY),
+                query.start.astimezone(UTC).date(),
+                query.end.astimezone(UTC).date(),
+            ),
         )
         weather = await self.client.get(
             self.client.weather_base_url,
             "/forecast",
             weather_params,
             validate=_validate_weather_forecast,
+            quota_units=_quota_units(
+                len(WEATHER_HOURLY),
+                query.start.astimezone(UTC).date(),
+                query.end.astimezone(UTC).date(),
+            ),
         )
 
         marine_rows = _hourly_rows(marine)
         weather_rows = _hourly_rows(weather)
         hours: list[ForecastHour] = []
-        for moment in sorted(set(marine_rows) | set(weather_rows)):
-            sea = marine_rows.get(moment, {})
-            air = weather_rows.get(moment, {})
+        common_times = sorted(set(marine_rows) & set(weather_rows))
+        if not common_times:
+            raise ProviderRequestError("Open-Meteo returned no overlapping forecast hours.")
+        for moment in common_times:
+            sea = marine_rows[moment]
+            air = weather_rows[moment]
             secondary = SwellComponent(
                 height_m=sea.get("secondary_swell_wave_height"),
                 period_s=sea.get("secondary_swell_wave_period"),
@@ -691,6 +726,11 @@ class OpenMeteoProvider:
             "/marine",
             params,
             validate=_validate_sea_level,
+            quota_units=_quota_units(
+                1,
+                query.start.astimezone(UTC).date(),
+                query.end.astimezone(UTC).date(),
+            ),
         )
         rows = _hourly_rows(payload)
         points = []
@@ -751,6 +791,7 @@ class OpenMeteoProvider:
                 "timeformat": "unixtime",
             },
             validate=_validate_astronomy,
+            quota_units=_quota_units(2, location_start, location_end),
         )
         location_tz = _zone(payload.get("timezone"), location_tz)
         daily = payload.get("daily")

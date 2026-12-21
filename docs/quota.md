@@ -100,12 +100,16 @@ treated as best-effort misses so a broken cache directory never breaks a fetch.
 ## Persistent Open-Meteo call budget
 
 `SURF_PAL_DAILY_CALL_BUDGET` (default **9000**; set `0` to disable) caps outbound
-Open-Meteo HTTP attempts per UTC day at the transport boundary. Every outbound
-attempt is reserved before it is sent, including retries; a forecast fetch uses two
-attempts (marine + weather). The counter persists as an atomic file
-`<SURF_PAL_CACHE_DIR>/openmeteo_budget.json` across autostop/restarts and resets at
-00:00 UTC. When exhausted, the client raises `ProviderQuotaError` without hitting
-the network; cached snapshots, resource caches and geocode hits remain usable.
+Open-Meteo quota units per UTC day at the transport boundary. Every outbound
+attempt is reserved transactionally in SQLite before it is sent, including
+retries. Units are conservative: a request with more than 10 variables or a date
+span over two weeks costs more than 1 (for example the 12-variable marine forecast
+reserves 2 units, weather reserves 1). The count persists in
+`<SURF_PAL_CACHE_DIR>/openmeteo_budget.sqlite3` across processes/restarts and
+resets at 00:00 UTC. If reservation cannot be persisted, an uncached request is
+rejected rather than bypassing the budget; cached snapshots, resource caches and
+geocode hits remain usable even when exhausted. Automatic HTTP redirects are
+disabled so they cannot add uncounted upstream calls.
 
 ## When a call costs a request
 

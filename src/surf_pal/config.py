@@ -12,8 +12,8 @@ Everything is environment driven so the server can run from any directory:
   ``profile_id`` stores its spots at ``<root>/<profile_id>/spots.json``.
 * ``SURF_PAL_ALLOW_REFRESH`` - set ``0`` to ignore ``refresh=true`` and use
   normal cache lookup (default ``1``).
-* ``SURF_PAL_DAILY_CALL_BUDGET`` - persistent daily outbound call budget for
-  Open-Meteo including retries (default ``9000``; ``0`` disables).
+* ``SURF_PAL_DAILY_CALL_BUDGET`` - persistent daily outbound quota-unit budget
+  for Open-Meteo including retries (default ``9000``; ``0`` disables).
 * ``SURF_PAL_CACHE_TTL`` - seconds to reuse identical API responses.
 """
 

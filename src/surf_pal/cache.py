@@ -13,7 +13,7 @@ import contextlib
 import hashlib
 import json
 import os
-import threading
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -37,7 +37,7 @@ ASTRONOMY_CACHE_MAX_STALE_HOURS = 168.0
 OSM_CACHE_TTL_HOURS = 24.0
 OSM_CACHE_MAX_STALE_HOURS = 168.0
 
-BUDGET_FILE_NAME = "openmeteo_budget.json"
+BUDGET_FILE_NAME = "openmeteo_budget.sqlite3"
 
 
 def normalized_coord(value: float) -> str:
@@ -114,7 +114,7 @@ class DiskCache:
             if not path.is_file():
                 return None
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return None
         if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION:
             return None
@@ -138,7 +138,6 @@ class DiskCache:
         moment = (fetched_at or datetime.now(UTC)).astimezone(UTC)
         payload = {
             "version": CACHE_VERSION,
-            "key": key,
             "fetched_at": moment.isoformat(),
             "data": data,
         }
@@ -174,7 +173,7 @@ class DiskCache:
                     fetched = parse_when(fetched_raw)
                     if fetched is not None:
                         age_ts = fetched.timestamp()
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
                 pass
             if stale_seconds is not None and now_ts - age_ts > stale_seconds:
                 with contextlib.suppress(OSError):
@@ -308,22 +307,8 @@ async def cached_call(
     return result.value
 
 
-_BUDGET_LOCKS_GUARD = threading.Lock()
-_BUDGET_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _budget_lock(path: Path) -> threading.Lock:
-    key = str(path.expanduser().resolve())
-    with _BUDGET_LOCKS_GUARD:
-        lock = _BUDGET_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _BUDGET_LOCKS[key] = lock
-        return lock
-
-
 class DailyCallBudget:
-    """Persistent UTC-day call budget stored as an atomic JSON file."""
+    """Persistent UTC-day call budget stored transactionally in SQLite."""
 
     def __init__(
         self,
@@ -335,59 +320,63 @@ class DailyCallBudget:
         self.limit = max(0, int(limit))
         self.path = path or (cache_dir() / BUDGET_FILE_NAME)
         self._today = today or (lambda: datetime.now(UTC).date())
-        self._memory_day = ""
-        self._memory_used = 0
-
-    def _read(self) -> tuple[str, int]:
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return "", 0
-        if not isinstance(raw, dict):
-            return "", 0
-        day = raw.get("date")
-        used = raw.get("used")
-        if not isinstance(day, str):
-            return "", 0
-        return day, used if isinstance(used, int) and used >= 0 else 0
-
-    def _write(self, day: str, used: int) -> None:
-        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps({"date": day, "used": used}), encoding="utf-8")
-            tmp.replace(self.path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
 
     def used(self) -> int:
         today = self._today().isoformat()
-        with _budget_lock(self.path):
-            file_day, file_used = self._read()
-            if file_day != today:
-                file_used = 0
-            memory = self._memory_used if self._memory_day == today else 0
-            return max(file_used, memory)
+        try:
+            conn = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
+        except sqlite3.Error:
+            return 0
+        try:
+            conn.execute("PRAGMA busy_timeout = 10000")
+            row = conn.execute("SELECT used FROM budget WHERE day = ?", (today,)).fetchone()
+            return int(row[0]) if row is not None else 0
+        except sqlite3.Error:
+            return 0
+        finally:
+            conn.close()
 
-    def reserve(self) -> int:
+    def reserve(self, units: int = 1) -> int:
         if self.limit <= 0:
             return 0
-        today = self._today().isoformat()
-        with _budget_lock(self.path):
-            file_day, file_used = self._read()
-            if file_day != today:
-                file_used = 0
-            if self._memory_day != today:
-                self._memory_day = today
-                self._memory_used = 0
-            used = max(file_used, self._memory_used)
-            if used >= self.limit:
+        cost = max(1, int(units))
+        conn: sqlite3.Connection | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
+            conn.execute("PRAGMA busy_timeout = 10000")
+            conn.execute("BEGIN IMMEDIATE")
+            # Sample the UTC day only after the write transaction is held.
+            today = self._today().isoformat()
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS budget (day TEXT PRIMARY KEY, used INTEGER NOT NULL)"
+            )
+            row = conn.execute("SELECT used FROM budget WHERE day = ?", (today,)).fetchone()
+            used = int(row[0]) if row is not None else 0
+            if used + cost > self.limit:
+                conn.execute("ROLLBACK")
                 raise ProviderQuotaError(
-                    f"Open-Meteo daily call budget exhausted ({used}/{self.limit} calls "
+                    f"Open-Meteo daily call budget exhausted ({used}/{self.limit} units "
                     f"for {today} UTC). Resets at 00:00 UTC; cached results remain available."
                 )
-            used += 1
-            self._memory_used = used
-            self._write(today, used)
-            return used
+            new_used = used + cost
+            conn.execute(
+                "INSERT INTO budget(day, used) VALUES(?, ?) "
+                "ON CONFLICT(day) DO UPDATE SET used = excluded.used",
+                (today, new_used),
+            )
+            conn.execute("DELETE FROM budget WHERE day <> ?", (today,))
+            conn.execute("COMMIT")
+            return new_used
+        except ProviderQuotaError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+            raise ProviderQuotaError(
+                f"Could not persist Open-Meteo daily call budget: {exc}"
+            ) from exc
+        finally:
+            if conn is not None:
+                conn.close()

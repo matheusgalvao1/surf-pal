@@ -71,12 +71,14 @@ make extra requests.
 
 ## Open-Meteo daily call budget
 
-A host may configure `SURF_PAL_DAILY_CALL_BUDGET` (default 9000; `0` disables). At
-the Open-Meteo transport boundary, every outbound attempt including retries
-reserves one unit in `<SURF_PAL_CACHE_DIR>/openmeteo_budget.json` for the UTC day;
-a forecast fetch normally uses 2. The counter survives restarts. When exhausted,
-the tool reports `Open-Meteo daily call budget exhausted`; cached forecasts,
-tides, astronomy and geocode results still work. Do not retry around it.
+A host may configure `SURF_PAL_DAILY_CALL_BUDGET` (default 9000 quota units; `0`
+disables). At the Open-Meteo transport boundary, every outbound attempt including
+retries reserves conservative units in `<SURF_PAL_CACHE_DIR>/openmeteo_budget.sqlite3`
+for the UTC day (marine forecast 2 units, weather 1; forecast fetch normally 3
+units total). Reservations use a SQLite transaction across processes and survive
+restarts; if storage fails, uncached requests are rejected. When exhausted, the
+tool reports `Open-Meteo daily call budget exhausted`; cached forecasts, tides,
+astronomy and geocode results still work. Do not retry around it.
 
 ## Stale fallback
 

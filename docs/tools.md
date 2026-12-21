@@ -164,11 +164,13 @@ astronomy(lat, lng, start?, days=3, timezone?)
 ```
 
 Sunrise, sunset, civil/nautical/astronomical dawn and dusk, daylight hours, and
-moonrise/moonset/illumination/phase per day. Rows are filtered to the requested
-local calendar days in the effective output timezone. Cached 24 h fresh / 7-day
-stale fallback; one request on a cache miss. Open-Meteo supplies sunrise/sunset
-only; the dawn fields and moon fields are `null` there. Returns `days`, `timezone`,
-`data` (`fetched_at_local`, `age_minutes`, `cached`, `stale`) and `quota`.
+moonrise/moonset/illumination/phase per day. Returns exactly `days` local calendar
+dates starting from the start date's local date in the effective output timezone;
+sunrise and sunset are assigned by their own date in that timezone. Cached 24 h
+fresh / 7-day stale fallback; one request on a cache miss. Open-Meteo supplies
+sunrise/sunset only; the dawn fields and moon fields are `null` there. Returns
+`days`, `timezone`, `data` (`fetched_at_local`, `age_minutes`, `cached`, `stale`)
+and `quota`.
 
 ---
 
