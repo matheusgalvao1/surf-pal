@@ -815,7 +815,7 @@ async def astronomy(
     _require_capability(provider, Capability.ASTRONOMY, "astronomy")
 
     days = await provider.fetch_astronomy(
-        AstronomyQuery(lat=lat, lng=lng, start=start_dt, end=end_dt)
+        AstronomyQuery(lat=lat, lng=lng, start=start_dt, end=end_dt, timezone=str(tz))
     )
     rows = [astronomy_day_dict(day, tz) for day in days]
 

@@ -303,7 +303,7 @@ class StormglassProvider:
 
     async def fetch_sea_level(self, query: TideQuery) -> SeaLevelSeries:
         data = await self.client.get(
-            "/tide/extremes/sea-level/point",
+            "/tide/sea-level/point",
             {
                 "lat": query.lat,
                 "lng": query.lng,

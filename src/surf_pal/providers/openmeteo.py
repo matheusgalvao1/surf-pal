@@ -6,8 +6,9 @@ import copy
 import json
 import os
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx2 as httpx
 
@@ -98,6 +99,25 @@ def _parse_timestamp(value: Any) -> datetime | None:
         except ValueError:
             return None
     return None
+
+
+def _zone(name: Any, fallback: ZoneInfo) -> ZoneInfo:
+    if isinstance(name, str) and name.strip():
+        try:
+            return ZoneInfo(name.strip())
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return fallback
+
+
+def _day_date(value: Any, location_tz: ZoneInfo) -> date | None:
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    moment = _parse_timestamp(value)
+    return moment.astimezone(location_tz).date() if moment is not None else None
 
 
 def _clean_params(params: dict[str, Any]) -> dict[str, Any]:
@@ -431,6 +451,7 @@ class OpenMeteoProvider:
         return SeaLevelSeries(points=points, station=None, basis="api")
 
     async def fetch_astronomy(self, query: AstronomyQuery) -> list[AstronomyDay]:
+        output_tz = _zone(query.timezone, ZoneInfo("UTC"))
         start_date = query.start.astimezone(UTC).date()
         end = query.end.astimezone(UTC)
         if end > query.start.astimezone(UTC):
@@ -446,9 +467,11 @@ class OpenMeteoProvider:
                 "daily": "sunrise,sunset",
                 "start_date": start_date.isoformat(),
                 "end_date": end_date.isoformat(),
-                "timezone": "UTC",
+                "timezone": "auto",
+                "timeformat": "unixtime",
             },
         )
+        location_tz = _zone(payload.get("timezone"), output_tz)
         daily = payload.get("daily")
         if not isinstance(daily, dict):
             return []
@@ -457,27 +480,28 @@ class OpenMeteoProvider:
         sunsets = daily.get("sunset") if isinstance(daily.get("sunset"), list) else []
         days: list[AstronomyDay] = []
         for index, raw_day in enumerate(times):
-            if not isinstance(raw_day, str):
-                continue
-            try:
-                moment = parse_when(raw_day)
-            except ValueError:
-                continue
-            if moment is None:
+            day_date = _day_date(raw_day, location_tz)
+            if day_date is None:
                 continue
             sunrise = None
             sunset = None
-            if index < len(sunrises) and isinstance(sunrises[index], str):
-                try:
-                    sunrise = parse_when(sunrises[index])
-                except ValueError:
-                    sunrise = None
-            if index < len(sunsets) and isinstance(sunsets[index], str):
-                try:
-                    sunset = parse_when(sunsets[index])
-                except ValueError:
-                    sunset = None
-            days.append(AstronomyDay(time=moment, sunrise=sunrise, sunset=sunset))
+            if index < len(sunrises):
+                sunrise = _parse_timestamp(sunrises[index])
+            if index < len(sunsets):
+                sunset = _parse_timestamp(sunsets[index])
+            # Label the row by the local calendar date of its sunrise/sunset in the
+            # caller's output timezone, so the row date always matches the displayed
+            # sunrise/sunset even when that differs from the UTC date.
+            anchor = sunrise or sunset
+            local_day = anchor.astimezone(output_tz).date() if anchor is not None else day_date
+            day_time = datetime(
+                local_day.year,
+                local_day.month,
+                local_day.day,
+                12,
+                tzinfo=output_tz,
+            ).astimezone(UTC)
+            days.append(AstronomyDay(time=day_time, sunrise=sunrise, sunset=sunset))
         return days
 
     async def fetch_elevation(self, lat: float, lng: float) -> Elevation:

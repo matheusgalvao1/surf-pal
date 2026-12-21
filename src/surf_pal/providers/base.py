@@ -268,6 +268,8 @@ class AstronomyQuery:
     lng: float
     start: datetime
     end: datetime
+    #: IANA timezone used for row date/day labels (defaults to UTC).
+    timezone: str = "UTC"
 
 
 @dataclass(frozen=True)

@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx2 as httpx
 import pytest
 
-from surf_pal.providers.base import ForecastQuery, ProviderRequestError, TideQuery
+import surf_pal.server as server
+from surf_pal.providers.base import AstronomyQuery, ForecastQuery, ProviderRequestError, TideQuery
 from surf_pal.providers.openmeteo import OpenMeteoClient, OpenMeteoProvider
 
 FIXTURES = Path(__file__).parent / "fixtures" / "providers" / "openmeteo"
@@ -160,6 +162,126 @@ async def test_tide_extremes_are_derived_from_the_sea_level_series() -> None:
         ("low", 0.1),
     ]
     assert len(requests) == 1
+
+
+async def test_astronomy_day_labels_follow_output_timezone_not_utc_date() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_fixture("astronomy_sao_paulo"))
+
+    provider = OpenMeteoProvider(
+        OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0)
+    )
+    days = await provider.fetch_astronomy(
+        AstronomyQuery(
+            lat=-27.158,
+            lng=-48.492,
+            start=datetime(2026, 12, 21, 17, tzinfo=UTC),
+            end=datetime(2026, 12, 24, 17, tzinfo=UTC),
+            timezone="America/Sao_Paulo",
+        )
+    )
+
+    assert len(requests) == 1
+    params = requests[0].url.params
+    assert params["timezone"] == "auto"
+    assert params["timeformat"] == "unixtime"
+    assert params["start_date"] == "2026-12-21"
+    assert params["end_date"] == "2026-12-24"
+
+    local = ZoneInfo("America/Sao_Paulo")
+    assert [day.time.astimezone(local).date().isoformat() for day in days] == [
+        "2026-12-21",
+        "2026-12-22",
+        "2026-12-23",
+        "2026-12-24",
+    ]
+    assert all(day.time.astimezone(local).hour == 12 for day in days)
+    assert days[0].sunrise == datetime.fromtimestamp(1797841012, UTC)
+    assert days[0].sunrise is not None
+    assert days[0].sunrise.astimezone(local).strftime("%Y-%m-%dT%H:%M") == "2026-12-21T05:16"
+
+
+async def test_astronomy_labels_handle_dst_transition_dates() -> None:
+    payload = {
+        "timezone": "Europe/Lisbon",
+        "utc_offset_seconds": 0,
+        "daily": {
+            # Local midnights around the 2026-03-29 DST change.
+            "time": [1774656000, 1774742400, 1774825200],
+            "sunrise": [1774681200, 1774765800, 1774852080],
+            "sunset": [1774764000, 1774851300, 1774937700],
+        },
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    provider = OpenMeteoProvider(
+        OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0)
+    )
+    days = await provider.fetch_astronomy(
+        AstronomyQuery(
+            lat=38.72,
+            lng=-9.14,
+            start=datetime(2026, 3, 28, 0, tzinfo=UTC),
+            end=datetime(2026, 3, 31, 0, tzinfo=UTC),
+            timezone="Europe/Lisbon",
+        )
+    )
+    local = ZoneInfo("Europe/Lisbon")
+    assert [day.time.astimezone(local).date().isoformat() for day in days] == [
+        "2026-03-28",
+        "2026-03-29",
+        "2026-03-30",
+    ]
+    assert all(day.time.astimezone(local).hour == 12 for day in days)
+
+
+async def test_astronomy_tool_labels_rows_in_non_utc_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_fixture("astronomy_sao_paulo"))
+
+    provider = OpenMeteoProvider(
+        OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0)
+    )
+    monkeypatch.setattr(server, "_provider", provider)
+
+    result = await server.mcp.call_tool(
+        "astronomy",
+        {
+            "lat": -27.158,
+            "lng": -48.492,
+            "start": "2026-12-21T17:00:00+00:00",
+            "days": 3,
+            "timezone": "America/Sao_Paulo",
+        },
+    )
+    payload = result.structured_content
+    assert payload is not None
+    rows = payload["days"]
+    # The inclusive end date is intentional and matches Stormglass for this input.
+    assert len(rows) == 4
+    assert [row["date"] for row in rows] == [
+        "2026-12-21",
+        "2026-12-22",
+        "2026-12-23",
+        "2026-12-24",
+    ]
+    assert [row["day"] for row in rows] == [
+        "Mon 21 Dec",
+        "Tue 22 Dec",
+        "Wed 23 Dec",
+        "Thu 24 Dec",
+    ]
+    assert rows[0]["sunrise"] == "2026-12-21T05:16-03:00"
+    assert rows[0]["sunset"] == "2026-12-21T19:08-03:00"
+    assert all(row["sunrise"][:10] == row["date"] for row in rows)
+    assert all(row["sunset"][:10] == row["date"] for row in rows)
 
 
 async def test_non_msl_datum_is_rejected_for_sea_level() -> None:

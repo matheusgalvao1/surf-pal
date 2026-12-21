@@ -80,7 +80,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
                     },
                 },
             )
-        if path.endswith("/tide/extremes/sea-level/point"):
+        if path.endswith("/tide/sea-level/point"):
             return httpx.Response(
                 200,
                 json={
@@ -903,6 +903,10 @@ async def test_tide_sea_level_tracks_trend(api: list[httpx.Request]) -> None:
     assert payload is not None
     trends = [row["trend"] for row in payload["sea_level"]]
     assert trends == [None, "rising", "falling"]
+    # Regression: Stormglass serves sea level at /tide/sea-level/point, not the
+    # tide-extremes path.
+    assert any(request.url.path.endswith("/v2/tide/sea-level/point") for request in api)
+    assert all("/extremes/sea-level" not in request.url.path for request in api)
 
 
 async def test_astronomy_localises_daylight(api: list[httpx.Request]) -> None:

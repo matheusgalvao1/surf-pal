@@ -67,7 +67,7 @@ def _stormglass_handler(request: httpx.Request) -> httpx.Response:
     routes = {
         "/weather/point": "forecast",
         "/tide/extremes/point": "tide_extremes",
-        "/tide/extremes/sea-level/point": "tide_sea_level",
+        "/tide/sea-level/point": "tide_sea_level",
         "/astronomy/point": "astronomy",
         "/elevation/point": "elevation",
         "/tide/stations/area": "stations",
