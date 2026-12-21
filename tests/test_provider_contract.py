@@ -109,7 +109,14 @@ async def _openmeteo_handler_async(request: httpx.Request) -> httpx.Response:
 
 
 def _openmeteo_provider(handler: Handler) -> Provider:
-    return OpenMeteoProvider(OpenMeteoClient(transport=httpx.MockTransport(handler), cache_ttl=0))
+    return OpenMeteoProvider(
+        OpenMeteoClient(
+            transport=httpx.MockTransport(handler),
+            cache_ttl=0,
+            backoff_seconds=0,
+            cooldown_seconds=0,
+        )
+    )
 
 
 STORMGLASS_CAPABILITIES = frozenset(

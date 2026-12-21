@@ -62,16 +62,44 @@ Every forecast reply states its own cost:
 `requests_used` is `0` when nothing was fetched, `1` for a Stormglass fetch, and
 `2` for an Open-Meteo forecast fetch.
 
+## Other disk caches
+
+Beyond forecast snapshots, similar data is cached in its own namespace under
+`SURF_PAL_CACHE_DIR` (separate subdirectories):
+
+| Data | Key includes | Fresh TTL | Stale fallback |
+| --- | --- | --- | --- |
+| `tide_extremes` | provider, coords, window, datum | 3 h | 48 h |
+| `tide_sea_level` | provider, coords, window, datum | 3 h | 48 h |
+| `astronomy` | provider, coords, window, output timezone | 24 h | 7 days |
+| `find_spot` / `describe_spot` (OSM) | normalized query or coords, limit/radius | 24 h | 7 days |
+
+`get_elevation` and `fetch_point_data` are not cached beyond the in-memory HTTP
+cache. If a provider call fails or the provider is in a rate-limit cooldown, a
+cached tide/sea-level/astronomy/geocode entry inside its stale window is served
+instead of failing. Entries are written atomically.
+
+Concurrent identical misses are coalesced per normalized cache key (provider,
+rounded coordinates to 4 decimals, window/source/datum/timezone as relevant), so
+two simultaneous calls share one upstream request instead of stampeding the API.
+Coordinates are rounded to 4 decimals (~11 m), matching forecast snapshots.
+
+Open-Meteo transient failures use bounded backoff with up to three attempts and
+honor `Retry-After` when it fits the bound; a 429 or repeated 5xx opens a short
+cooldown so bursts do not hammer the API. A larger `Retry-After` skips the sleep
+and opens the cooldown immediately, falling back to stale cache if available.
+Stormglass requests keep their single retry behavior.
+
 ## When a call costs a request
 
-Only `surf_forecast` reads the snapshot. It answers from disk when **all four** of
-these are true:
+Only `surf_forecast` reads the forecast snapshot. It answers from disk when
+**all four** of these are true:
 
 1. the same coordinates and `source` were fetched before (coordinates are compared
    to 4 decimal places, about 11 m),
 2. that snapshot covers the requested window,
 3. it was fetched less than 3 hours ago (`SURF_PAL_SNAPSHOT_TTL`),
-4. `refresh` is not set.
+4. `refresh` is not set (or is disabled by `SURF_PAL_ALLOW_REFRESH=0`).
 
 Otherwise the call fetches: 1 Stormglass credit, or 2 Open-Meteo calls. The 3 hours
 are measured from the **fetch**, not from your last question, so asking every hour
@@ -86,17 +114,20 @@ does not postpone the refresh.
 | A coordinate ~15 m away | 1 / 2 - it is a different file |
 | `refresh=true` | 1 / 2 |
 
-Everything else calls its own endpoint and is **not** served from the snapshot:
-`tide_extremes`, `tide_sea_level`, `astronomy`, `get_elevation` and
-`fetch_point_data` cost one request per call, however recent the spot's forecast
-is (Stormglass; Open-Meteo supports the first four at one call each and rejects
-`fetch_point_data`). Identical repeats within 15 minutes are absorbed by the
-in-memory cache (`SURF_PAL_CACHE_TTL`).
+`tide_extremes`, `tide_sea_level`, `astronomy` and `get_elevation` cost one
+request on a cache miss, however recent the forecast snapshot is; the first three
+are served from their own disk caches within the TTL above (Stormglass and
+Open-Meteo both support them; `get_elevation` is uncached). `fetch_point_data` is
+uncached and Stormglass-only. OSM lookups are cached both in memory
+(`SURF_PAL_CACHE_TTL`) and on disk; Nominatim/Overpass requests remain paced to at
+most one per second globally, and cached hits never touch that throttle.
 
 `refresh=true` cannot override an exhausted quota: with no credit left it falls
 back to a snapshot up to 48 hours old (`data.stale: true`) or returns the quota
-error. The 00:00 UTC quota reset and the 3-hour snapshot TTL are independent - a
-new quota day does not make old data fresh.
+error. Hosts can set `SURF_PAL_ALLOW_REFRESH=0` (default `1`): then `refresh=true`
+is ignored and behaves as a normal cache lookup, fetching only when no fresh
+snapshot covers the window. The 00:00 UTC quota reset and the 3-hour snapshot TTL
+are independent - a new quota day does not make old data fresh.
 
 ## Budget arithmetic (Stormglass)
 
@@ -133,8 +164,8 @@ break again is free. With Open-Meteo the same habits fit comfortably inside
 | `402` | Stormglass daily quota exceeded; the server reports `used/limit` and suggests waiting for 00:00 UTC. |
 | `403` | Invalid Stormglass key. Run `check_api_key`. |
 | `422` | The API rejected a parameter or coordinate; the detail is passed through. |
-| `429` | Open-Meteo rate limit; wait and retry. |
-| `5xx` / timeout | One retry, then a stale snapshot if one exists, then an error. |
+| `429` | Open-Meteo rate limit: bounded retries honor `Retry-After`, then a short cooldown; serve stale cache if available, then report the wait. |
+| `5xx` / timeout | Bounded retry, then a stale snapshot/cache if one exists, then an error. |
 
 Requests that fail are not cached, so a failure does not silently poison later
 answers.

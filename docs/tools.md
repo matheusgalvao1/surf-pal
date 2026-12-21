@@ -19,6 +19,9 @@ when one covers the window (see [quota.md](quota.md)).
   or the call answered from cache.
 * **Location is optional.** Omit `spot` and `lat`/`lng` and the server uses
   `SURF_PAL_DEFAULT_SPOT`; if that isn't configured, it asks for coordinates.
+* **Caching.** Forecast snapshots, tides, sea level, astronomy and OSM geocoding
+  results persist on disk under `SURF_PAL_CACHE_DIR`; identical concurrent misses
+  share one upstream request. See [quota.md](quota.md#other-disk-caches).
 
 ---
 
@@ -42,7 +45,7 @@ request or 2 Open-Meteo calls); see
 | `hours` | Window length when `end` is omitted. Default 120, max 360 (15 days) on Stormglass or 168 (7 days) on Open-Meteo. |
 | `interval_hours` | Sampling step for returned rows. Default 3, use 1 for a session. |
 | `source` | Model selection. Stormglass: `all` (default, every model plus spread), `sg`, or `sg,ecmwf`. Open-Meteo: `all` (`best_match`) or one marine model id such as `ecmwf_wam`. |
-| `refresh` | Force a new request even when a recent snapshot exists. Still limited by quota. Default false. |
+| `refresh` | Force a new request even when a recent snapshot exists. Still limited by quota. Hosts can set `SURF_PAL_ALLOW_REFRESH=0` so `refresh=true` is ignored (normal cache lookup). Default false. |
 | `units`, `timezone` | Per-call overrides. |
 
 Returns:

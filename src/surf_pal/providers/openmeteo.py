@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -138,13 +141,25 @@ class OpenMeteoClient:
         marine_base_url: str | None = None,
         cache_ttl: float | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_attempts: int = 3,
+        backoff_seconds: float = 0.5,
+        max_backoff_seconds: float = 8.0,
+        cooldown_seconds: float = 30.0,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.weather_base_url = (weather_base_url or DEFAULT_WEATHER_BASE_URL).rstrip("/")
         self.marine_base_url = (marine_base_url or DEFAULT_MARINE_BASE_URL).rstrip("/")
         self.cache_ttl = _cache_ttl_from_env() if cache_ttl is None else cache_ttl
+        self.max_attempts = max(1, max_attempts)
+        self.backoff_seconds = max(0.0, backoff_seconds)
+        self.max_backoff_seconds = max(0.0, max_backoff_seconds)
+        self.cooldown_seconds = max(0.0, cooldown_seconds)
+        self._sleep = sleep or asyncio.sleep
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._cooldown_until = 0.0
+        self._cooldown_quota = False
         self.network_requests = 0
 
     def _client(self) -> httpx.AsyncClient:
@@ -182,28 +197,112 @@ class OpenMeteoClient:
             self._cache[cache_key] = (time.monotonic() + self.cache_ttl, copy.deepcopy(data))
         return data
 
+    async def _wait(self, delay: float) -> None:
+        if delay > 0:
+            await self._sleep(delay)
+
+    def _backoff_delay(self, attempt: int) -> float:
+        return min(self.max_backoff_seconds, self.backoff_seconds * (2**attempt))
+
+    def _open_cooldown(self, *, quota: bool, retry_after: float | None = None) -> None:
+        if self.cooldown_seconds <= 0 and retry_after is None:
+            self._cooldown_until = 0.0
+            return
+        base = (
+            self.cooldown_seconds
+            if retry_after is None
+            else max(self.cooldown_seconds, retry_after)
+        )
+        self._cooldown_until = time.monotonic() + min(base, 300.0)
+        self._cooldown_quota = quota
+
+    @staticmethod
+    def _retry_after_seconds(response: httpx.Response) -> float | None:
+        raw = response.headers.get("retry-after")
+        if not raw or not raw.strip():
+            return None
+        try:
+            return max(0.0, float(raw.strip()))
+        except ValueError:
+            pass
+        try:
+            moment = parsedate_to_datetime(raw.strip())
+        except (TypeError, ValueError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return max(0.0, (moment - datetime.now(UTC)).total_seconds())
+
+    @staticmethod
+    def _detail(data: Any) -> str:
+        payload = data if isinstance(data, dict) else {}
+        for key in ("reason", "error", "raw"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return "no details"
+
     async def _request(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
-        for attempt in range(2):
+        if self._cooldown_until > time.monotonic():
+            remaining = max(1, int(self._cooldown_until - time.monotonic() + 0.999))
+            if self._cooldown_quota:
+                raise ProviderQuotaError(
+                    f"Open-Meteo is cooling down after recent rate limits; retry in {remaining}s."
+                )
+            raise ProviderRequestError(
+                f"Open-Meteo is cooling down after recent errors; retry in {remaining}s."
+            )
+
+        last_error: ProviderError | None = None
+        for attempt in range(self.max_attempts):
             try:
                 response = await self._client().get(url, params=params)
             except httpx.TransportError as exc:
-                if attempt == 0:
-                    continue
-                raise ProviderRequestError(
+                last_error = ProviderRequestError(
                     f"Could not reach Open-Meteo ({type(exc).__name__}: {exc})."
-                ) from exc
+                )
+                if attempt + 1 < self.max_attempts:
+                    await self._wait(self._backoff_delay(attempt))
+                    continue
+                self._open_cooldown(quota=False)
+                raise last_error from exc
 
             self.network_requests += 1
             data = self._decode(response)
-            if response.status_code == 200:
+            status = response.status_code
+            if status == 200:
                 if isinstance(data, dict):
+                    self._cooldown_until = 0.0
                     return data
+                self._open_cooldown(quota=False)
                 raise ProviderRequestError("Open-Meteo returned an unexpected response body.")
-            if response.status_code >= 500 and attempt == 0:
-                continue
-            raise self._error_for(response.status_code, data)
 
-        raise ProviderRequestError("Open-Meteo request failed.")
+            if status == 429:
+                detail = self._detail(data)
+                retry_after = self._retry_after_seconds(response)
+                suffix = f" Retry after {retry_after:g}s." if retry_after is not None else ""
+                error = ProviderQuotaError(
+                    f"Open-Meteo rate limit exceeded (HTTP 429: {detail}).{suffix}"
+                )
+                if attempt + 1 < self.max_attempts:
+                    delay = retry_after if retry_after is not None else self._backoff_delay(attempt)
+                    if delay <= self.max_backoff_seconds:
+                        await self._wait(delay)
+                        continue
+                self._open_cooldown(quota=True, retry_after=retry_after)
+                raise error
+
+            if status >= 500:
+                last_error = self._error_for(status, data)
+                if attempt + 1 < self.max_attempts:
+                    await self._wait(self._backoff_delay(attempt))
+                    continue
+                self._open_cooldown(quota=False)
+                raise last_error
+
+            raise self._error_for(status, data)
+
+        raise last_error or ProviderRequestError("Open-Meteo request failed.")
 
     @staticmethod
     def _decode(response: httpx.Response) -> Any:
@@ -214,16 +313,7 @@ class OpenMeteoClient:
 
     @staticmethod
     def _error_for(status: int, data: Any) -> ProviderError:
-        payload = data if isinstance(data, dict) else {}
-        detail = ""
-        reason = payload.get("reason")
-        if isinstance(reason, str):
-            detail = reason
-        elif isinstance(payload.get("error"), str):
-            detail = str(payload["error"])
-        elif isinstance(payload.get("raw"), str):
-            detail = payload["raw"]
-        detail = detail or "no details"
+        detail = OpenMeteoClient._detail(data)
 
         if status in (401, 403):
             return ProviderAuthError(

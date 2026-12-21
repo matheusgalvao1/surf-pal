@@ -76,6 +76,10 @@ def _parse_time(value: Any) -> datetime | None:
     return None
 
 
+def _iso_time(value: datetime | None) -> str | None:
+    return None if value is None else value.astimezone(UTC).isoformat()
+
+
 @dataclass(frozen=True)
 class SwellComponent:
     height_m: float | None = None
@@ -222,6 +226,26 @@ class TideExtreme:
     type: str | None = None
     height_m: float | None = None
 
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "time": _iso_time(self.time),
+            "type": self.type,
+            "height_m": self.height_m,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> TideExtreme | None:
+        if not isinstance(raw, dict):
+            return None
+        moment = _parse_time(raw.get("time"))
+        if moment is None:
+            return None
+        return cls(
+            time=moment,
+            type=raw.get("type") if isinstance(raw.get("type"), str) else None,
+            height_m=_number(raw.get("height_m")),
+        )
+
 
 @dataclass(frozen=True)
 class Station:
@@ -241,6 +265,27 @@ class Station:
         }
         return {key: value for key, value in values.items() if value is not None}
 
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "distance_km": self.distance_km,
+            "lat": self.lat,
+            "lng": self.lng,
+            "source": self.source,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> Station | None:
+        if not isinstance(raw, dict):
+            return None
+        return cls(
+            name=raw.get("name") if isinstance(raw.get("name"), str) else None,
+            distance_km=_number(raw.get("distance_km")),
+            lat=_number(raw.get("lat")),
+            lng=_number(raw.get("lng")),
+            source=raw.get("source") if isinstance(raw.get("source"), str) else None,
+        )
+
 
 @dataclass(frozen=True)
 class TideExtremes:
@@ -248,11 +293,46 @@ class TideExtremes:
     station: Station | None = None
     basis: str = "api"
 
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "extremes": [item.to_json() for item in self.extremes],
+            "station": self.station.to_json() if self.station is not None else None,
+            "basis": self.basis,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> TideExtremes | None:
+        if not isinstance(raw, dict):
+            return None
+        extremes_raw = raw.get("extremes")
+        if not isinstance(extremes_raw, list):
+            return None
+        extremes = [item for entry in extremes_raw if (item := TideExtreme.from_json(entry))]
+        station = Station.from_json(raw.get("station"))
+        basis = raw.get("basis")
+        return cls(
+            extremes=extremes,
+            station=station,
+            basis=basis if isinstance(basis, str) and basis else "api",
+        )
+
 
 @dataclass(frozen=True)
 class SeaLevelPoint:
     time: datetime
     height_m: float | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {"time": _iso_time(self.time), "height_m": self.height_m}
+
+    @classmethod
+    def from_json(cls, raw: Any) -> SeaLevelPoint | None:
+        if not isinstance(raw, dict):
+            return None
+        moment = _parse_time(raw.get("time"))
+        if moment is None:
+            return None
+        return cls(time=moment, height_m=_number(raw.get("height_m")))
 
 
 @dataclass(frozen=True)
@@ -260,6 +340,29 @@ class SeaLevelSeries:
     points: list[SeaLevelPoint] = field(default_factory=list)
     station: Station | None = None
     basis: str = "api"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "points": [point.to_json() for point in self.points],
+            "station": self.station.to_json() if self.station is not None else None,
+            "basis": self.basis,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> SeaLevelSeries | None:
+        if not isinstance(raw, dict):
+            return None
+        points_raw = raw.get("points")
+        if not isinstance(points_raw, list):
+            return None
+        points = [point for entry in points_raw if (point := SeaLevelPoint.from_json(entry))]
+        station = Station.from_json(raw.get("station"))
+        basis = raw.get("basis")
+        return cls(
+            points=points,
+            station=station,
+            basis=basis if isinstance(basis, str) and basis else "api",
+        )
 
 
 @dataclass(frozen=True)
@@ -288,6 +391,52 @@ class AstronomyDay:
     moon_illumination: float | None = None
     moon_phase_current: str | None = None
     moon_phase_closest: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "time": _iso_time(self.time),
+            "sunrise": _iso_time(self.sunrise),
+            "sunset": _iso_time(self.sunset),
+            "civil_dawn": _iso_time(self.civil_dawn),
+            "civil_dusk": _iso_time(self.civil_dusk),
+            "nautical_dawn": _iso_time(self.nautical_dawn),
+            "nautical_dusk": _iso_time(self.nautical_dusk),
+            "astronomical_dawn": _iso_time(self.astronomical_dawn),
+            "astronomical_dusk": _iso_time(self.astronomical_dusk),
+            "moonrise": _iso_time(self.moonrise),
+            "moonset": _iso_time(self.moonset),
+            "moon_illumination": self.moon_illumination,
+            "moon_phase_current": self.moon_phase_current,
+            "moon_phase_closest": self.moon_phase_closest,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> AstronomyDay | None:
+        if not isinstance(raw, dict):
+            return None
+        moment = _parse_time(raw.get("time"))
+        if moment is None:
+            return None
+        return cls(
+            time=moment,
+            sunrise=_parse_time(raw.get("sunrise")),
+            sunset=_parse_time(raw.get("sunset")),
+            civil_dawn=_parse_time(raw.get("civil_dawn")),
+            civil_dusk=_parse_time(raw.get("civil_dusk")),
+            nautical_dawn=_parse_time(raw.get("nautical_dawn")),
+            nautical_dusk=_parse_time(raw.get("nautical_dusk")),
+            astronomical_dawn=_parse_time(raw.get("astronomical_dawn")),
+            astronomical_dusk=_parse_time(raw.get("astronomical_dusk")),
+            moonrise=_parse_time(raw.get("moonrise")),
+            moonset=_parse_time(raw.get("moonset")),
+            moon_illumination=_number(raw.get("moon_illumination")),
+            moon_phase_current=raw.get("moon_phase_current")
+            if isinstance(raw.get("moon_phase_current"), str)
+            else None,
+            moon_phase_closest=raw.get("moon_phase_closest")
+            if isinstance(raw.get("moon_phase_closest"), str)
+            else None,
+        )
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,8 @@ Everything is environment driven so the server can run from any directory:
 * ``SURF_PAL_UNITS``     - default unit system: ``metric``, ``imperial`` or ``surf``.
 * ``SURF_PAL_SOURCE``    - default model selection (provider-specific; ``all`` by default).
 * ``SURF_PAL_SPOTS_FILE``- path to a JSON file of named spots.
+* ``SURF_PAL_ALLOW_REFRESH`` - set ``0`` to ignore ``refresh=true`` and use
+  normal cache lookup (default ``1``).
 * ``SURF_PAL_CACHE_TTL`` - seconds to reuse identical API responses.
 """
 
@@ -102,6 +104,12 @@ def geocoder_disabled() -> bool:
     """True when name resolution should stay offline."""
     raw = os.environ.get("SURF_PAL_DISABLE_GEOCODER", "").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def allow_refresh() -> bool:
+    """False when hosts disable model/user-triggered ``refresh=true``."""
+    raw = os.environ.get("SURF_PAL_ALLOW_REFRESH", "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 
 def spots_path() -> Path:

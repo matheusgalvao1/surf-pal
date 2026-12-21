@@ -97,8 +97,16 @@ stop; do not estimate conditions from memory.
   data is; do not present it as current.
 * `quota: null` on a cached reply is normal (and always `null` on Open-Meteo).
   `check_api_key` confirms Stormglass quota or Open-Meteo reachability for free.
-* After 48 hours without a successful fetch, the snapshot is no longer served. The
-  error is intentional; do not try to work around it.
+* Tides, sea level, astronomy and OSM lookups have their own disk caches and also
+  serve stale entries when the upstream fails; an empty `quota` does not mean
+  those results were fresh.
+* After the stale window (48 h for forecasts/tides, 7 days for astronomy/OSM) the
+  cached entry is no longer served. The error is intentional; do not try to work
+  around it.
+* `refresh=true` may be ignored when the host sets `SURF_PAL_ALLOW_REFRESH=0`;
+  report the cached result instead of claiming a fresh fetch.
+* Open-Meteo 429s use bounded retries and a short cooldown; if it says it is
+  cooling down, wait rather than retrying immediately.
 
 ## Safety
 

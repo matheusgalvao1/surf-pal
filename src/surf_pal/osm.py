@@ -14,12 +14,21 @@ import asyncio
 import math
 import time
 import unicodedata
+import weakref
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx2 as httpx
 
+from .cache import (
+    OSM_CACHE_MAX_STALE_HOURS,
+    OSM_CACHE_TTL_HOURS,
+    DiskCache,
+    cache_key,
+    cached_call,
+    coord_key,
+)
 from .config import contact_email, geocoder_url
 from .geo import haversine_km
 from .units import angle_difference
@@ -37,6 +46,21 @@ PROJECT_URL = "https://github.com/matheusgalvao1/surf-pal"
 #: Places that a surfer is likely to mean when they name a break.
 _BEACH_TYPES = {"beach", "beach_resort"}
 _PLACE_CLASSES = {"natural", "leisure", "place", "boundary", "amenity"}
+
+#: One global Nominatim/OSM pacing state per process (one request per second).
+_THROTTLE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_LAST_REQUEST_AT = 0.0
+
+
+def _throttle_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _THROTTLE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _THROTTLE_LOCKS[loop] = lock
+    return lock
 
 
 class OsmError(Exception):
@@ -68,11 +92,72 @@ class Place:
             "source": self.source,
         }
 
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "lat": self.lat,
+            "lng": self.lng,
+            "kind": self.kind,
+            "region": self.region,
+            "country": self.country,
+            "full_name": self.full_name,
+            "source": self.source,
+            "importance": self.importance,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> Place | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            lat = float(raw["lat"])
+            lng = float(raw["lng"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        importance = raw.get("importance")
+        return cls(
+            name=str(raw.get("name") or "Unnamed"),
+            lat=lat,
+            lng=lng,
+            kind=str(raw.get("kind") or ""),
+            region=raw.get("region") if isinstance(raw.get("region"), str) else None,
+            country=raw.get("country") if isinstance(raw.get("country"), str) else None,
+            full_name=raw.get("full_name") if isinstance(raw.get("full_name"), str) else None,
+            source=str(raw.get("source") or "nominatim"),
+            importance=float(importance)
+            if isinstance(importance, (int, float)) and not isinstance(importance, bool)
+            else None,
+        )
+
 
 @dataclass
 class Coastline:
     segments: list[tuple[tuple[float, float], tuple[float, float]]] = field(default_factory=list)
     source: str = ""
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "segments": [[[start[0], start[1]], [end[0], end[1]]] for start, end in self.segments],
+            "source": self.source,
+        }
+
+    @classmethod
+    def from_json(cls, raw: Any) -> Coastline:
+        if not isinstance(raw, dict):
+            return cls()
+        segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        raw_segments = raw.get("segments")
+        if isinstance(raw_segments, list):
+            for item in raw_segments:
+                try:
+                    start, end = item
+                    segments.append(
+                        ((float(start[0]), float(start[1])), (float(end[0]), float(end[1])))
+                    )
+                except (TypeError, ValueError, IndexError):
+                    continue
+        source = raw.get("source")
+        return cls(segments=segments, source=source if isinstance(source, str) else "")
 
 
 @dataclass(frozen=True)
@@ -220,8 +305,7 @@ class OsmClient:
         self.cache_ttl = cache_ttl
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
-        self._lock = asyncio.Lock()
-        self._last_call = 0.0
+        self._disk = DiskCache("osm")
         self._cache: dict[str, tuple[float, Any]] = {}
 
     def _client(self) -> httpx.AsyncClient:
@@ -242,23 +326,41 @@ class OsmClient:
             self._http = None
 
     async def _throttle(self) -> None:
-        async with self._lock:
-            wait = self.min_interval - (time.monotonic() - self._last_call)
+        global _LAST_REQUEST_AT
+        async with _throttle_lock():
+            wait = self.min_interval - (time.monotonic() - _LAST_REQUEST_AT)
             if wait > 0:
                 await asyncio.sleep(wait)
-            self._last_call = time.monotonic()
+            _LAST_REQUEST_AT = time.monotonic()
 
     async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         """One HTTP call, paced to the Nominatim/OSM rate limit."""
         await self._throttle()
         return await self._client().request(method, url, **kwargs)
 
-    async def _cached(self, key: str, fetch: Any) -> Any:
+    async def _cached(
+        self,
+        key: str,
+        fetch: Any,
+        *,
+        encode: Any = lambda value: value,
+        decode: Any = lambda value: value,
+    ) -> Any:
         hit = self._cache.get(key)
         if hit and hit[0] > time.monotonic():
             return hit[1]
-        value = await fetch()
-        self._cache[key] = (time.monotonic() + self.cache_ttl, value)
+        value = await cached_call(
+            self._disk,
+            key,
+            ttl_hours=OSM_CACHE_TTL_HOURS,
+            max_stale_hours=OSM_CACHE_MAX_STALE_HOURS,
+            fetch=fetch,
+            encode=encode,
+            decode=decode,
+            fallback_errors=(OsmError,),
+        )
+        if self.cache_ttl > 0:
+            self._cache[key] = (time.monotonic() + self.cache_ttl, value)
         return value
 
     async def search(self, query: str, *, limit: int = 5) -> list[Place]:
@@ -301,8 +403,13 @@ class OsmClient:
                 return []
             return [place for item in payload if (place := _place_from(item)) is not None]
 
-        key = "search:" + query.strip().lower() + ":" + str(limit)
-        return await self._cached(key, fetch)
+        key = cache_key("search", " ".join(query.strip().lower().split()), limit)
+        return await self._cached(
+            key,
+            fetch,
+            encode=lambda places: [place.to_json() for place in places],
+            decode=_decode_places,
+        )
 
     async def reverse(self, lat: float, lng: float) -> Place | None:
         """Nearest named natural feature (beach, bay, ...) to a coordinate.
@@ -335,8 +442,13 @@ class OsmClient:
                     return place
             return None
 
-        key = f"reverse:{lat:.3f},{lng:.3f}"
-        return await self._cached(key, fetch)
+        key = cache_key("reverse", coord_key(lat, lng))
+        return await self._cached(
+            key,
+            fetch,
+            encode=lambda place: None if place is None else place.to_json(),
+            decode=_decode_place,
+        )
 
     async def coastline(self, lat: float, lng: float, *, radius_m: int = 3000) -> Coastline:
         """Coastline segments around a point; Overpass first, then the OSM map API."""
@@ -347,8 +459,13 @@ class OsmClient:
             except OsmError:
                 return await self._coastline_map_api(lat, lng, radius_m)
 
-        key = f"coast:{lat:.3f},{lng:.3f}:{radius_m}"
-        return await self._cached(key, fetch)
+        key = cache_key("coastline", coord_key(lat, lng), radius_m)
+        return await self._cached(
+            key,
+            fetch,
+            encode=lambda coastline: coastline.to_json(),
+            decode=_decode_coastline,
+        )
 
     async def _coastline_overpass(self, lat: float, lng: float, radius_m: int) -> Coastline:
         query = (
@@ -449,6 +566,33 @@ def _coastline_from_osm_json(response: Any) -> Coastline:
     if not segments:
         raise OsmError("No coastline found near that point.")
     return Coastline(segments=segments, source="osm:map-api")
+
+
+def _decode_places(data: Any) -> list[Place]:
+    if not isinstance(data, list):
+        raise ValueError("Invalid cached place list.")
+    places: list[Place] = []
+    for item in data:
+        place = Place.from_json(item)
+        if place is None:
+            raise ValueError("Invalid cached place.")
+        places.append(place)
+    return places
+
+
+def _decode_place(data: Any) -> Place | None:
+    if data is None:
+        return None
+    place = Place.from_json(data)
+    if place is None:
+        raise ValueError("Invalid cached place.")
+    return place
+
+
+def _decode_coastline(data: Any) -> Coastline:
+    if not isinstance(data, dict):
+        raise ValueError("Invalid cached coastline.")
+    return Coastline.from_json(data)
 
 
 def _place_from(item: dict[str, Any]) -> Place | None:

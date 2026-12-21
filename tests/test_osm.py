@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import httpx2 as httpx
 import pytest
 
@@ -305,3 +308,40 @@ async def test_coastline_raises_when_both_sources_fail() -> None:
 
     with pytest.raises(OsmError):
         await _client(handler).coastline(-27.16, -48.492)
+
+
+async def test_contact_email_is_used_in_user_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SURF_PAL_CONTACT_EMAIL", "surfer@example.com")
+    seen: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["user-agent"])
+        return httpx.Response(200, json=NOMINATIM_RESPONSE)
+
+    client = OsmClient(transport=httpx.MockTransport(handler), min_interval=0.0, cache_ttl=0)
+    await client.search("Mariscal")
+    assert seen
+    assert "surf-pal" in seen[0]
+    assert "surfer@example.com" in seen[0]
+
+
+async def test_global_throttle_paces_requests_across_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("surf_pal.osm._LAST_REQUEST_AT", 0.0)
+    timestamps: list[float] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        timestamps.append(time.monotonic())
+        return httpx.Response(200, json=[NOMINATIM_RESPONSE[1]])
+
+    first = OsmClient(transport=httpx.MockTransport(handler), min_interval=0.04, cache_ttl=0)
+    second = OsmClient(transport=httpx.MockTransport(handler), min_interval=0.04, cache_ttl=0)
+    await asyncio.gather(
+        first.search("First Beach", limit=1),
+        second.search("Second Beach", limit=1),
+    )
+    assert len(timestamps) == 2
+    assert timestamps[1] - timestamps[0] >= 0.03

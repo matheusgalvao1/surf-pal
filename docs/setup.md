@@ -92,9 +92,10 @@ Notes:
 | `SURF_PAL_GEOCODER_URL` | `https://nominatim.openstreetmap.org` | Nominatim-compatible geocoder for `find_spot`/`describe_spot`. Keyless. |
 | `SURF_PAL_CONTACT_EMAIL` | none | Optional contact appended to the OSM User-Agent. |
 | `SURF_PAL_DISABLE_GEOCODER` | off | `1` makes name lookup and coastline derivation fully offline. |
-| `SURF_PAL_CACHE_DIR` | `~/.cache/surf-pal` | Forecast snapshots (pruned after 7 days). |
-| `SURF_PAL_SNAPSHOT_TTL` | `3` | Hours a snapshot is reused, measured from the fetch, before a call refreshes it. |
+| `SURF_PAL_CACHE_DIR` | `~/.cache/surf-pal` | Forecast snapshots plus namespaced disk caches for tides, sea level, astronomy and OSM geocoding (pruned after 7 days for snapshots). |
+| `SURF_PAL_SNAPSHOT_TTL` | `3` | Hours a forecast snapshot is reused, measured from the fetch, before a call refreshes it. |
 | `SURF_PAL_CACHE_TTL` | `900` | Seconds identical HTTP responses are reused in memory. |
+| `SURF_PAL_ALLOW_REFRESH` | `1` | Set `0` to ignore tool/user `refresh=true`; the call uses normal cache lookup instead (useful for public bots). |
 | `STORMGLASS_BASE_URL` | `https://api.stormglass.io/v2` | Override for tests or a proxy. |
 
 Every tool also accepts `units` and `timezone` per call, which override the
