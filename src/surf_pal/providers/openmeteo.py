@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import math
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx2 as httpx
 
+from ..cache import BUDGET_FILE_NAME, DailyCallBudget
+from ..config import get_daily_call_budget
+from ..store import cache_dir
 from ..timeutil import parse_when, timezone_for_coords
 from .base import (
     AstronomyDay,
@@ -92,7 +100,10 @@ def _parse_timestamp(value: Any) -> datetime | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), UTC)
+        try:
+            return datetime.fromtimestamp(float(value), UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(value, str):
         try:
             return parse_when(value)
@@ -147,6 +158,72 @@ def _clean_params(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _hourly_validator(
+    required: tuple[str, ...], require_numeric: tuple[str, ...] = ()
+) -> Callable[[dict[str, Any]], bool]:
+    def validate(payload: dict[str, Any]) -> bool:
+        hourly = payload.get("hourly")
+        if not isinstance(hourly, dict):
+            return False
+        times = hourly.get("time")
+        if not isinstance(times, list) or not times:
+            return False
+        if not all(_parse_timestamp(value) is not None for value in times):
+            return False
+        for field in required:
+            values = hourly.get(field)
+            if not isinstance(values, list) or len(values) != len(times):
+                return False
+        for field in require_numeric:
+            values = hourly.get(field)
+            if not isinstance(values, list) or not any(_num(v) is not None for v in values):
+                return False
+        return True
+
+    return validate
+
+
+_validate_marine_forecast = _hourly_validator(("wave_height",), ("wave_height",))
+_validate_weather_forecast = _hourly_validator(
+    ("wind_speed_10m", "temperature_2m"), ("wind_speed_10m", "temperature_2m")
+)
+_validate_check = _hourly_validator(("temperature_2m",), ("temperature_2m",))
+_validate_sea_level = _hourly_validator(("sea_level_height_msl",), ("sea_level_height_msl",))
+
+
+def _quota_units(variable_count: int, start_date: date, end_date: date) -> int:
+    """Conservative Open-Meteo call units for one outbound request.
+
+    Open-Meteo counts requests with more than 10 variables or more than two
+    weeks fractionally; charge whole units so a local budget cannot undercount.
+    """
+    span_days = max(1, (end_date - start_date).days + 1)
+    variable_units = max(1, math.ceil(variable_count / 10))
+    day_units = max(1, math.ceil(span_days / 14))
+    return variable_units * day_units
+
+
+def _validate_astronomy(payload: dict[str, Any]) -> bool:
+    daily = payload.get("daily")
+    if not isinstance(daily, dict):
+        return False
+    times = daily.get("time")
+    sunrises = daily.get("sunrise")
+    sunsets = daily.get("sunset")
+    if not all(isinstance(values, list) and values for values in (times, sunrises, sunsets)):
+        return False
+    if len(times) != len(sunrises) or len(times) != len(sunsets):
+        return False
+    return all(_parse_timestamp(value) is not None for value in (*times, *sunrises, *sunsets))
+
+
+def _validate_elevation(payload: dict[str, Any]) -> bool:
+    raw = payload.get("elevation")
+    if isinstance(raw, list):
+        return bool(raw) and _num(raw[0]) is not None
+    return _num(raw) is not None
+
+
 class OpenMeteoClient:
     """Small async HTTP client for the two keyless Open-Meteo endpoints."""
 
@@ -157,21 +234,51 @@ class OpenMeteoClient:
         marine_base_url: str | None = None,
         cache_ttl: float | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_attempts: int = 3,
+        backoff_seconds: float = 0.5,
+        max_backoff_seconds: float = 8.0,
+        cooldown_seconds: float = 30.0,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        clock: Callable[[], float] | None = None,
+        daily_budget: int | None = None,
+        budget_path: Path | None = None,
+        budget_today: Callable[[], date] | None = None,
+        max_cache_entries: int = 128,
     ) -> None:
         self.weather_base_url = (weather_base_url or DEFAULT_WEATHER_BASE_URL).rstrip("/")
         self.marine_base_url = (marine_base_url or DEFAULT_MARINE_BASE_URL).rstrip("/")
         self.cache_ttl = _cache_ttl_from_env() if cache_ttl is None else cache_ttl
+        self.max_attempts = max(1, max_attempts)
+        self.backoff_seconds = max(0.0, backoff_seconds)
+        self.max_backoff_seconds = max(0.0, max_backoff_seconds)
+        self.cooldown_seconds = max(0.0, cooldown_seconds)
+        self.max_cache_entries = max(1, max_cache_entries)
+        self._sleep = sleep or asyncio.sleep
+        self._clock = clock or time.monotonic
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._cooldown_until = 0.0
+        self._cooldown_kind: str | None = None
+        self._cooldown_generation = 0
+        self._probe_in_flight = False
         self.network_requests = 0
+        limit = get_daily_call_budget() if daily_budget is None else max(0, int(daily_budget))
+        self.daily_call_budget = limit
+        self._budget: DailyCallBudget | None = None
+        if limit > 0:
+            self._budget = DailyCallBudget(
+                limit,
+                budget_path or (cache_dir() / BUDGET_FILE_NAME),
+                today=budget_today,
+            )
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
             self._http = httpx.AsyncClient(
                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
                 timeout=httpx.Timeout(25.0, connect=10.0),
-                follow_redirects=True,
+                follow_redirects=False,
                 transport=self._transport,
             )
         return self._http
@@ -181,6 +288,9 @@ class OpenMeteoClient:
             await self._http.aclose()
             self._http = None
 
+    def _now(self) -> float:
+        return self._clock()
+
     async def get(
         self,
         base_url: str,
@@ -188,61 +298,220 @@ class OpenMeteoClient:
         params: dict[str, Any],
         *,
         use_cache: bool = True,
+        validate: Callable[[dict[str, Any]], bool] | None = None,
+        quota_units: int = 1,
     ) -> dict[str, Any]:
         query = _clean_params(params)
         cache_key = f"{base_url}{path}?" + json.dumps(query, sort_keys=True, default=str)
         if use_cache and self.cache_ttl > 0:
             hit = self._cache.get(cache_key)
-            if hit and hit[0] > time.monotonic():
-                return copy.deepcopy(hit[1])
+            if hit is not None:
+                if hit[0] > time.monotonic():
+                    return copy.deepcopy(hit[1])
+                self._cache.pop(cache_key, None)
 
-        data = await self._request(f"{base_url}{path}", query)
+        data = await self._request(f"{base_url}{path}", query, validate, quota_units)
         if use_cache and self.cache_ttl > 0:
+            if cache_key not in self._cache and len(self._cache) >= self.max_cache_entries:
+                self._cache.pop(next(iter(self._cache)), None)
             self._cache[cache_key] = (time.monotonic() + self.cache_ttl, copy.deepcopy(data))
         return data
 
-    async def _request(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
-        for attempt in range(2):
+    async def _wait(self, delay: float) -> None:
+        if delay > 0:
+            await self._sleep(delay)
+
+    def _backoff_delay(self, attempt: int) -> float:
+        return min(self.max_backoff_seconds, self.backoff_seconds * (2**attempt))
+
+    def _raise_cooldown(self, kind: str, remaining: float) -> None:
+        seconds = max(1, int(remaining + 0.999))
+        if kind == "quota":
+            raise ProviderQuotaError(
+                f"Open-Meteo is cooling down after recent rate limits; retry in {seconds}s."
+            )
+        raise ProviderRequestError(
+            f"Open-Meteo is cooling down after recent errors; retry in {seconds}s."
+        )
+
+    def _finish_probe(self, is_probe: bool) -> None:
+        if is_probe:
+            self._probe_in_flight = False
+
+    def _clear_cooldown(self) -> None:
+        self._cooldown_until = 0.0
+        self._cooldown_kind = None
+        self._probe_in_flight = False
+
+    def _enter_attempt(self, *, own_generation: int | None = None) -> tuple[int, bool]:
+        now = self._now()
+        if self._cooldown_until > now:
+            if (
+                own_generation is not None
+                and self._cooldown_generation == own_generation
+                and self._cooldown_kind == "quota"
+                and not self._probe_in_flight
+            ):
+                self._probe_in_flight = True
+                return self._cooldown_generation, True
+            self._raise_cooldown(self._cooldown_kind or "transient", self._cooldown_until - now)
+        if self._cooldown_until > 0:
+            if self._probe_in_flight:
+                self._raise_cooldown(self._cooldown_kind or "transient", 1.0)
+            self._probe_in_flight = True
+            return self._cooldown_generation, True
+        return self._cooldown_generation, False
+
+    def _on_success(self, generation: int, is_probe: bool) -> None:
+        if is_probe:
+            self._probe_in_flight = False
+        if self._cooldown_generation == generation and (
+            is_probe or self._cooldown_until <= self._now()
+        ):
+            self._clear_cooldown()
+
+    def _record_cooldown(self, kind: str, until: float) -> int | None:
+        now = self._now()
+        existing_active = self._cooldown_until > now
+        if existing_active:
+            existing_kind = self._cooldown_kind or "transient"
+            if existing_kind == "quota" and kind == "transient":
+                return None
+            if existing_kind == kind:
+                if until <= self._cooldown_until:
+                    return None
+                self._cooldown_until = until
+                self._cooldown_generation += 1
+                return self._cooldown_generation
+            self._cooldown_kind = "quota"
+            self._cooldown_until = max(self._cooldown_until, until)
+            self._cooldown_generation += 1
+            return self._cooldown_generation
+        self._cooldown_kind = kind
+        self._cooldown_until = until
+        self._cooldown_generation += 1
+        return self._cooldown_generation
+
+    @staticmethod
+    def _retry_after_seconds(response: httpx.Response) -> float | None:
+        raw = response.headers.get("retry-after")
+        if not raw or not raw.strip():
+            return None
+        try:
+            return max(0.0, float(raw.strip()))
+        except ValueError:
+            pass
+        try:
+            moment = parsedate_to_datetime(raw.strip())
+        except (TypeError, ValueError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return max(0.0, (moment - datetime.now(UTC)).total_seconds())
+
+    @staticmethod
+    def _detail(data: Any) -> str:
+        payload = data if isinstance(data, dict) else {}
+        for key in ("reason", "error", "raw"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return "no details"
+
+    async def _request(
+        self,
+        url: str,
+        params: dict[str, Any],
+        validate: Callable[[dict[str, Any]], bool] | None = None,
+        quota_units: int = 1,
+    ) -> dict[str, Any]:
+        own_generation: int | None = None
+        last_error: ProviderError | None = None
+        for attempt in range(self.max_attempts):
+            attempt_generation, is_probe = self._enter_attempt(own_generation=own_generation)
+            own_generation = None
+            if self._budget is not None:
+                try:
+                    self._budget.reserve(quota_units)
+                except ProviderQuotaError:
+                    self._finish_probe(is_probe)
+                    raise
             try:
                 response = await self._client().get(url, params=params)
             except httpx.TransportError as exc:
-                if attempt == 0:
-                    continue
-                raise ProviderRequestError(
+                self._finish_probe(is_probe)
+                last_error = ProviderRequestError(
                     f"Could not reach Open-Meteo ({type(exc).__name__}: {exc})."
-                ) from exc
+                )
+                if attempt + 1 < self.max_attempts:
+                    await self._wait(self._backoff_delay(attempt))
+                    continue
+                self._record_cooldown("transient", self._now() + self.cooldown_seconds)
+                raise last_error from exc
+            except BaseException:
+                self._finish_probe(is_probe)
+                raise
 
             self.network_requests += 1
-            data = self._decode(response)
-            if response.status_code == 200:
-                if isinstance(data, dict):
+            try:
+                data = response.json()
+                json_ok = True
+            except ValueError:
+                data = {"raw": response.text[:500]}
+                json_ok = False
+            status = response.status_code
+            if status == 200:
+                if json_ok and isinstance(data, dict) and (validate is None or validate(data)):
+                    self._on_success(attempt_generation, is_probe)
                     return data
-                raise ProviderRequestError("Open-Meteo returned an unexpected response body.")
-            if response.status_code >= 500 and attempt == 0:
-                continue
-            raise self._error_for(response.status_code, data)
+                self._finish_probe(is_probe)
+                last_error = ProviderRequestError("Open-Meteo returned an invalid response body.")
+                if attempt + 1 < self.max_attempts:
+                    await self._wait(self._backoff_delay(attempt))
+                    continue
+                self._record_cooldown("transient", self._now() + self.cooldown_seconds)
+                raise last_error
 
-        raise ProviderRequestError("Open-Meteo request failed.")
+            if status == 429:
+                self._finish_probe(is_probe)
+                detail = self._detail(data)
+                retry_after = self._retry_after_seconds(response)
+                suffix = f" Retry after {retry_after:g}s." if retry_after is not None else ""
+                error = ProviderQuotaError(
+                    f"Open-Meteo rate limit exceeded (HTTP 429: {detail}).{suffix}"
+                )
+                if attempt + 1 < self.max_attempts:
+                    delay = retry_after if retry_after is not None else self._backoff_delay(attempt)
+                    if delay <= self.max_backoff_seconds:
+                        generation = self._record_cooldown("quota", self._now() + delay)
+                        if generation is not None:
+                            own_generation = generation
+                            await self._wait(delay)
+                            continue
+                if retry_after is not None:
+                    deadline = self._now() + max(retry_after, self.cooldown_seconds)
+                else:
+                    deadline = self._now() + self.cooldown_seconds
+                self._record_cooldown("quota", deadline)
+                raise error
 
-    @staticmethod
-    def _decode(response: httpx.Response) -> Any:
-        try:
-            return response.json()
-        except ValueError:
-            return {"raw": response.text[:500]}
+            if status >= 500:
+                self._finish_probe(is_probe)
+                last_error = self._error_for(status, data)
+                if attempt + 1 < self.max_attempts:
+                    await self._wait(self._backoff_delay(attempt))
+                    continue
+                self._record_cooldown("transient", self._now() + self.cooldown_seconds)
+                raise last_error
+
+            self._finish_probe(is_probe)
+            raise self._error_for(status, data)
+
+        raise last_error or ProviderRequestError("Open-Meteo request failed.")
 
     @staticmethod
     def _error_for(status: int, data: Any) -> ProviderError:
-        payload = data if isinstance(data, dict) else {}
-        detail = ""
-        reason = payload.get("reason")
-        if isinstance(reason, str):
-            detail = reason
-        elif isinstance(payload.get("error"), str):
-            detail = str(payload["error"])
-        elif isinstance(payload.get("raw"), str):
-            detail = payload["raw"]
-        detail = detail or "no details"
+        detail = OpenMeteoClient._detail(data)
 
         if status in (401, 403):
             return ProviderAuthError(
@@ -368,15 +637,38 @@ class OpenMeteoProvider:
             }
         )
 
-        marine = await self.client.get(self.client.marine_base_url, "/marine", marine_params)
-        weather = await self.client.get(self.client.weather_base_url, "/forecast", weather_params)
+        marine = await self.client.get(
+            self.client.marine_base_url,
+            "/marine",
+            marine_params,
+            validate=_validate_marine_forecast,
+            quota_units=_quota_units(
+                len(MARINE_HOURLY),
+                query.start.astimezone(UTC).date(),
+                query.end.astimezone(UTC).date(),
+            ),
+        )
+        weather = await self.client.get(
+            self.client.weather_base_url,
+            "/forecast",
+            weather_params,
+            validate=_validate_weather_forecast,
+            quota_units=_quota_units(
+                len(WEATHER_HOURLY),
+                query.start.astimezone(UTC).date(),
+                query.end.astimezone(UTC).date(),
+            ),
+        )
 
         marine_rows = _hourly_rows(marine)
         weather_rows = _hourly_rows(weather)
         hours: list[ForecastHour] = []
-        for moment in sorted(set(marine_rows) | set(weather_rows)):
-            sea = marine_rows.get(moment, {})
-            air = weather_rows.get(moment, {})
+        common_times = sorted(set(marine_rows) & set(weather_rows))
+        if not common_times:
+            raise ProviderRequestError("Open-Meteo returned no overlapping forecast hours.")
+        for moment in common_times:
+            sea = marine_rows[moment]
+            air = weather_rows[moment]
             secondary = SwellComponent(
                 height_m=sea.get("secondary_swell_wave_height"),
                 period_s=sea.get("secondary_swell_wave_period"),
@@ -411,6 +703,10 @@ class OpenMeteoProvider:
                     sea_level_m=sea.get("sea_level_height_msl"),
                 )
             )
+        if not any(
+            hour.wave_height_m is not None or hour.swell_height_m is not None for hour in hours
+        ):
+            raise ProviderRequestError("Open-Meteo returned no usable wave data.")
         label = selected or "best_match"
         return ForecastBundle(
             hours=hours,
@@ -429,7 +725,17 @@ class OpenMeteoProvider:
                 "cell_selection": "sea",
             }
         )
-        payload = await self.client.get(self.client.marine_base_url, "/marine", params)
+        payload = await self.client.get(
+            self.client.marine_base_url,
+            "/marine",
+            params,
+            validate=_validate_sea_level,
+            quota_units=_quota_units(
+                1,
+                query.start.astimezone(UTC).date(),
+                query.end.astimezone(UTC).date(),
+            ),
+        )
         rows = _hourly_rows(payload)
         points = []
         for moment in sorted(rows):
@@ -488,6 +794,8 @@ class OpenMeteoProvider:
                 "timezone": "auto",
                 "timeformat": "unixtime",
             },
+            validate=_validate_astronomy,
+            quota_units=_quota_units(2, location_start, location_end),
         )
         location_tz = _zone(payload.get("timezone"), location_tz)
         daily = payload.get("daily")
@@ -553,6 +861,7 @@ class OpenMeteoProvider:
             self.client.weather_base_url,
             "/elevation",
             {"latitude": lat, "longitude": lng},
+            validate=_validate_elevation,
         )
         raw = payload.get("elevation")
         if isinstance(raw, list):
@@ -580,6 +889,7 @@ class OpenMeteoProvider:
                 "timezone": "UTC",
             },
             use_cache=False,
+            validate=_validate_check,
         )
         return CheckResult(
             ok=True,

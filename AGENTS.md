@@ -30,6 +30,7 @@ as the code.
 | `src/surf_pal/client.py` | Stormglass HTTP client, typed errors, in-memory cache |
 | `src/surf_pal/providers/` | Canonical forecast model, provider protocol and Stormglass adapter |
 | `src/surf_pal/forecast.py` | Canonical hours to scored rows, summaries and astronomy output |
+| `src/surf_pal/cache.py` | Namespaced disk caches, single-flight coalescing and atomic writes |
 | `src/surf_pal/store.py` | Canonical on-disk snapshots: 3 h TTL, 48 h stale fallback, 7-day prune |
 | `src/surf_pal/surf.py` | Score, ratings, wind/alignment factors |
 | `src/surf_pal/units.py` | Unit systems, compass points, wind and swell relations |

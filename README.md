@@ -13,7 +13,9 @@ surf_forecast(spot="itacoatiara")
 Any MCP-capable agent can use it over stdio. One wide forecast fetch per spot is
 cached on disk, so follow-up questions about the same break are free - with
 Stormglass that is 240 hours, every parameter and every model for one credit; with
-keyless Open-Meteo it is 168 hours using two calls from a 10,000/day free budget.
+keyless Open-Meteo it is 168 hours using two HTTP requests (marine + weather),
+which reserve three conservative local quota units (marine 2, weather 1) against
+the 10,000 calls/day upstream budget.
 
 ## Why not call the API directly
 
@@ -48,9 +50,12 @@ with no notion of a break. This server does the interpretation once:
 | `set_default_spot` | Make a saved break the daily default | 0 |
 | `check_api_key` | Key valid? How much quota left? | 0 |
 
-Costs are Stormglass requests; with Open-Meteo a `surf_forecast` fetch uses 2 calls
-from its much larger keyless budget, and `fetch_point_data`/`find_tide_stations`
-are unavailable. See [docs/quota.md](docs/quota.md).
+Costs are Stormglass requests; with Open-Meteo a `surf_forecast` fetch uses 2 HTTP
+requests, normally 3 local quota units (marine 2 + weather 1), and
+`fetch_point_data`/`find_tide_stations` are unavailable. Forecast snapshots, tides,
+sea level, astronomy and OSM lookups are cached on disk with stale fallback, and
+identical concurrent misses share one upstream request. See
+[docs/quota.md](docs/quota.md).
 
 Typical flow: `list_spots` → `surf_forecast` → `tide_extremes` or `astronomy` when
 time of day matters. For a new beach: `find_spot` → confirm → `describe_spot` →

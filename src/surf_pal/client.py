@@ -57,12 +57,14 @@ class StormglassClient:
         base_url: str | None = None,
         cache_ttl: float | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_cache_entries: int = 128,
     ) -> None:
         self.api_key = (api_key or os.environ.get("STORMGLASS_API_KEY", "")).strip()
         self.base_url = (
             base_url or os.environ.get("STORMGLASS_BASE_URL") or DEFAULT_BASE_URL
         ).rstrip("/")
         self.cache_ttl = _cache_ttl_from_env() if cache_ttl is None else cache_ttl
+        self.max_cache_entries = max(1, max_cache_entries)
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -137,6 +139,8 @@ class StormglassClient:
 
         data = await self._request(path, query)
         if effective_ttl > 0 and use_cache:
+            if cache_key not in self._cache and len(self._cache) >= self.max_cache_entries:
+                self._cache.pop(next(iter(self._cache)), None)
             self._cache[cache_key] = (time.monotonic() + effective_ttl, copy.deepcopy(data))
         return data
 

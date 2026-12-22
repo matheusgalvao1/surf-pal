@@ -161,10 +161,10 @@ class SnapshotStore:
             return None
 
     def save(self, snapshot: Snapshot) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
         path = self._path(snapshot.lat, snapshot.lng, snapshot.source, snapshot.provider)
         tmp = path.with_suffix(".tmp")
         try:
+            self.directory.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(snapshot.to_json()), encoding="utf-8")
             tmp.replace(path)
         except OSError:

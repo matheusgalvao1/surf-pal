@@ -30,6 +30,9 @@ when one covers the window (see [quota.md](quota.md)).
 * **Location is optional.** Omit `spot` and `lat`/`lng` and the server uses the
   profile's default spot (or `SURF_PAL_DEFAULT_SPOT` in legacy mode); if that isn't
   configured, it asks for coordinates.
+* **Caching.** Forecast snapshots, tides, sea level, astronomy and OSM geocoding
+  results persist on disk under `SURF_PAL_CACHE_DIR`; identical concurrent misses
+  share one upstream request. See [quota.md](quota.md#other-disk-caches).
 
 ---
 
@@ -53,7 +56,7 @@ request or 2 Open-Meteo calls); see
 | `hours` | Window length when `end` is omitted. Default 120, max 360 (15 days) on Stormglass or 168 (7 days) on Open-Meteo. |
 | `interval_hours` | Sampling step for returned rows. Default 3, use 1 for a session. |
 | `source` | Model selection. Stormglass: `all` (default, every model plus spread), `sg`, or `sg,ecmwf`. Open-Meteo: `all` (`best_match`) or one marine model id such as `ecmwf_wam`. |
-| `refresh` | Force a new request even when a recent snapshot exists. Still limited by quota. Default false. |
+| `refresh` | Force a new request even when a recent snapshot exists. Still limited by quota. Hosts can set `SURF_PAL_ALLOW_REFRESH=0` so `refresh=true` is ignored (normal cache lookup). Default false. |
 | `units`, `timezone` | Per-call overrides. |
 
 Returns:
@@ -122,14 +125,16 @@ marks a snapshot reused after the API failed or the quota ran out. On Open-Meteo
 tide_extremes(lat, lng, start?, end?, hours=48, datum="MSL", units?, timezone?)
 ```
 
-High and low tides. On Stormglass they come from the nearest station and always cost
-one request (`basis: "api"`). On Open-Meteo they are derived from modelled
+High and low tides. On Stormglass they come from the nearest station
+(`basis: "api"`). On Open-Meteo they are derived from modelled
 `sea_level_height_msl` (`basis: "derived"`, `station: null`) and are approximate
-near coasts.
+near coasts. Cached on disk for 3 h fresh / 48 h stale fallback; one request on a
+cache miss.
 
 Returns `extremes` (`time`, `time_local`, `label`, `type` of `high`/`low`,
-`height`), `station` (`name`, `distance_km`, …, or `null`), `datum`, `units`, plus
-a `caveat` when the station is more than 40 km away.
+`height`), `station` (`name`, `distance_km`, …, or `null`), `datum`, `units`,
+`data` (`fetched_at_local`, `age_minutes`, `cached`, `stale`), plus a `caveat` when
+the station is more than 40 km away.
 
 Tip: `datum` accepts `LAT`, `MLLW`, `MLW`, `MSL`, `MHW`, `MHHW`, `HAT` on
 Stormglass; Open-Meteo supports `MSL` only.
@@ -145,8 +150,10 @@ tide_sea_level(lat, lng, start?, end?, hours=24, datum="MSL",
 
 Hourly sea level. Returns `sea_level` rows with `height` and `trend`
 (`rising`/`falling`/`steady` versus the previous returned row), plus `station`
-(`null` on Open-Meteo), `datum`, `units`, `basis`. One request. Open-Meteo uses
-modelled sea level referenced to `MSL`, so that is the only supported datum.
+(`null` on Open-Meteo), `datum`, `units`, `basis`, and `data`
+(`fetched_at_local`, `age_minutes`, `cached`, `stale`). Cached 3 h fresh / 48 h
+stale fallback; one request on a cache miss. Open-Meteo uses modelled sea level
+referenced to `MSL`, so that is the only supported datum.
 
 ---
 
@@ -157,9 +164,13 @@ astronomy(lat, lng, start?, days=3, timezone?)
 ```
 
 Sunrise, sunset, civil/nautical/astronomical dawn and dusk, daylight hours, and
-moonrise/moonset/illumination/phase per day. One request. `days` is 1-14.
-Open-Meteo supplies sunrise/sunset only; the dawn fields and moon fields are
-`null` there.
+moonrise/moonset/illumination/phase per day. Returns exactly `days` local calendar
+dates starting from the start date's local date in the effective output timezone;
+sunrise and sunset are assigned by their own date in that timezone. Cached 24 h
+fresh / 7-day stale fallback; one request on a cache miss. Open-Meteo supplies
+sunrise/sunset only; the dawn fields and moon fields are `null` there. Returns
+`days`, `timezone`, `data` (`fetched_at_local`, `age_minutes`, `cached`, `stale`)
+and `quota`.
 
 ---
 

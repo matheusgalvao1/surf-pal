@@ -15,6 +15,8 @@ def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     # Never read or write the developer's real spots.json.
     monkeypatch.setenv("SURF_PAL_SPOTS_FILE", str(tmp_path / "spots.json"))
     for name in (
+        "SURF_PAL_ALLOW_REFRESH",
+        "SURF_PAL_DAILY_CALL_BUDGET",
         "SURF_PAL_DEFAULT_SPOT",
         "SURF_PAL_PROFILES_DIR",
         "SURF_PAL_PROVIDER",

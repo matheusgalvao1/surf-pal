@@ -93,9 +93,11 @@ Notes:
 | `SURF_PAL_GEOCODER_URL` | `https://nominatim.openstreetmap.org` | Nominatim-compatible geocoder for `find_spot`/`describe_spot`. Keyless. |
 | `SURF_PAL_CONTACT_EMAIL` | none | Optional contact appended to the OSM User-Agent. |
 | `SURF_PAL_DISABLE_GEOCODER` | off | `1` makes name lookup and coastline derivation fully offline. |
-| `SURF_PAL_CACHE_DIR` | `~/.cache/surf-pal` | Forecast snapshots (pruned after 7 days). |
-| `SURF_PAL_SNAPSHOT_TTL` | `3` | Hours a snapshot is reused, measured from the fetch, before a call refreshes it. |
-| `SURF_PAL_CACHE_TTL` | `900` | Seconds identical HTTP responses are reused in memory. |
+| `SURF_PAL_CACHE_DIR` | `~/.cache/surf-pal` | Forecast snapshots, namespaced resource/OSM caches (pruned/evicted), and the persistent Open-Meteo budget file. |
+| `SURF_PAL_SNAPSHOT_TTL` | `3` | Hours a forecast snapshot is reused, measured from the fetch, before a call refreshes it. |
+| `SURF_PAL_CACHE_TTL` | `900` | Seconds identical HTTP responses are reused in memory (also bounded per provider client). |
+| `SURF_PAL_ALLOW_REFRESH` | `1` | Set `0` to ignore tool/user `refresh=true`; the call uses normal cache lookup instead (useful for public bots). |
+| `SURF_PAL_DAILY_CALL_BUDGET` | `9000` | Persistent UTC-day outbound Open-Meteo quota-unit budget, including retries; `0` disables. Marine requests reserve 2 units (12 variables), weather 1; ~9000 stays safely under the 10,000/day free limit. |
 | `STORMGLASS_BASE_URL` | `https://api.stormglass.io/v2` | Override for tests or a proxy. |
 
 Every tool also accepts `units` and `timezone` per call, which override the
@@ -129,9 +131,11 @@ share; use its customer endpoint or self-host for commercial use.
 The OpenStreetMap services have no account, but their fair-use policy asks for an
 identifying User-Agent, at most about one request per second, caching, and no bulk
 downloads. The server does all of that: it sends `surf-pal/<version>` (optionally
-with `SURF_PAL_CONTACT_EMAIL`), throttles to one call per second, and caches results
-for a day. A lookup only happens for a beach that is not already in your spot
-file, so normal use is a handful of requests in total.
+with `SURF_PAL_CONTACT_EMAIL`), throttles to one call per second process-wide, and
+caches results for a day on disk. OSM search cache keys are hashed and raw search
+phrases are not written into cache metadata. A lookup only happens for a beach
+that is not already in your spot file, so normal use is a handful of requests in
+total.
 
 Set `SURF_PAL_DISABLE_GEOCODER=1` to remove third-party lookups entirely: saved
 spots still resolve, and tools still accept `lat`/`lng`.
