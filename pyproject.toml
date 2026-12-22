@@ -1,6 +1,6 @@
 [project]
 name = "surf-pal"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server that turns Stormglass marine data into surf forecasts for AI agents"
 readme = "README.md"
 license = "MIT"
