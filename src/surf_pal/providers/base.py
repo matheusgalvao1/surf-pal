@@ -288,6 +288,11 @@ class AstronomyDay:
     moon_illumination: float | None = None
     moon_phase_current: str | None = None
     moon_phase_closest: str | None = None
+    #: Daylight hours from the original provider solar pair, when known.
+    daylight_hours: float | None = None
+    #: True when the provider explicitly resolved the solar pair (None then means
+    #: the displayed sunrise/sunset are not a pair, not "compute from timestamps").
+    daylight_known: bool = False
 
 
 @dataclass(frozen=True)

@@ -70,10 +70,15 @@ stop; do not estimate conditions from memory.
 
 ## Time and units
 
-* Naive times (`2026-12-12T06:00`) are read in the tool's `timezone`. If the user
-  is somewhere else, pass `timezone` explicitly.
+* Naive times (`2026-12-12T06:00`) are read in the tool's `timezone`, which
+  defaults to the resolved spot's IANA land timezone, then `SURF_PAL_TIMEZONE`
+  (open-water coordinates fall back to that env value). If the user is somewhere
+  else, pass `timezone` explicitly.
 * `today` and `tomorrow` also depend on that timezone. Near midnight, confirm which
-  day they mean.
+  day they mean. `+Nh` offsets add in UTC and `+Nd`/`+Nw` advance local calendar
+  days across DST.
+* A naive time inside a DST gap or fall-back overlap is an error; pass an explicit
+  UTC offset (e.g. `-04:00` or `-05:00`) or `Z`.
 * `units` is `metric` (m, m/s, °C), `imperial` (ft, mph, °F) or `surf` (ft, knots,
   °C). Reply in the units the tool returned; do not convert silently.
 * Each row has UTC `time` and local `time_local`. Quote `time_local` and its

@@ -41,6 +41,7 @@ from .config import (
     set_file_default,
     slugify,
     spots_path,
+    validate_profile_id,
 )
 from .forecast import (
     astronomy_day_dict,
@@ -70,6 +71,8 @@ from .timeutil import (
     now_utc,
     parse_when,
     resolve_timezone,
+    start_of_local_day,
+    timezone_for_coords,
 )
 from .units import (
     UnitSystem,
@@ -113,8 +116,9 @@ WhenArg = Annotated[
     Field(
         description=(
             "ISO-8601 time (2026-12-08T06:00), 'now', 'today', 'tomorrow', or an "
-            "offset like '+36h'. Naive times are read in the tool's `timezone`; add "
-            "a Z or offset for absolute time. Defaults to now."
+            "offset like '+36h' or '+3d'. Naive times are read in the tool's `timezone`; "
+            "add a Z or offset for absolute time. Minutes/hours add in UTC; days/weeks "
+            "use local calendar days. Defaults to now."
         )
     ),
 ]
@@ -132,7 +136,8 @@ TimezoneArg = Annotated[
     Field(
         description=(
             "IANA timezone for local times, e.g. 'America/Sao_Paulo' or "
-            "'Europe/Lisbon'. Defaults to SURF_PAL_TIMEZONE or UTC."
+            "'Europe/Lisbon'. Defaults to the resolved spot's timezone, then "
+            "SURF_PAL_TIMEZONE or UTC."
         )
     ),
 ]
@@ -141,6 +146,15 @@ DatumArg = Annotated[
     Field(description="Reference level for tide heights. Defaults to MSL."),
 ]
 SourceArg = Annotated[str | None, Field(description=SOURCE_GUIDE)]
+ProfileArg = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Internal host-injected profile id (numeric Telegram user id). "
+            "Leave unset for single-user/legacy spot storage."
+        )
+    ),
+]
 
 
 # -- server ----------------------------------------------------------------
@@ -205,6 +219,8 @@ def _tool_errors(fn: Any) -> Any:
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
+            if kwargs.get("profile_id") is not None:
+                validate_profile_id(kwargs["profile_id"])
             return await fn(*args, **kwargs)
         except ToolError:
             raise
@@ -223,36 +239,56 @@ def _require_capability(provider: Provider, capability: Capability, tool: str) -
 # -- shared helpers --------------------------------------------------------
 
 
+def _resolve_tz(timezone: str | None, lat: float, lng: float) -> ZoneInfo:
+    """Explicit timezone, else the spot's IANA zone, else SURF_PAL_TIMEZONE."""
+    if timezone is not None and timezone.strip():
+        return resolve_timezone(timezone)
+    detected = timezone_for_coords(lat, lng)
+    if detected is not None:
+        return detected
+    return resolve_timezone(get_default_timezone())
+
+
 def _location(
-    spot: str | None, lat: float | None, lng: float | None
+    spot: str | None,
+    lat: float | None,
+    lng: float | None,
+    profile_id: str | None = None,
 ) -> tuple[str, float, float, Spot | None]:
     """Resolve a saved spot name or explicit coordinates.
 
-    With nothing supplied, falls back to ``SURF_PAL_DEFAULT_SPOT``.
+    With nothing supplied, falls back to the profile's default spot (or the
+    legacy default when no profile id is given).
     """
     from_default = False
     if spot is None and lat is None and lng is None:
-        default = get_default_spot()
+        default = get_default_spot(profile_id)
         if default:
             spot, from_default = default, True
 
+    path = spots_path(profile_id)
     if spot:
         if lat is not None or lng is not None:
             raise ToolError("Pass either a saved `spot` name or `lat`/`lng`, not both.")
-        spots = load_spots()
+        spots = load_spots(path)
         found = spots.get(spot.strip().lower())
         if found is None:
             known = sorted({s.name for s in spots.values()})
             listing = ", ".join(known) if known else "none configured"
             if from_default:
+                if profile_id is not None:
+                    raise ToolError(
+                        f"Default spot '{spot}' for this profile does not exist. "
+                        f"Known spots: {listing}. Fix the default in {path}."
+                    )
                 raise ToolError(
                     f"SURF_PAL_DEFAULT_SPOT is set to '{spot}', but no such spot exists. "
-                    f"Known spots: {listing}. Fix the name in {spots_path()} or unset "
+                    f"Known spots: {listing}. Fix the name in {path} or unset "
                     "the variable."
                 )
             raise ToolError(
                 f"Unknown spot '{spot}'. Known spots: {listing}. "
-                f"Add it to {spots_path()} or pass lat/lng instead."
+                f"Add it to {path} or pass lat/lng instead."
             )
         return found.name, found.lat, found.lng, found
 
@@ -263,26 +299,30 @@ def _location(
     return f"{lat:.4f},{lng:.4f}", lat, lng, None
 
 
-def _resolve_coords(lat: float | None, lng: float | None) -> tuple[float, float]:
+def _resolve_coords(
+    lat: float | None, lng: float | None, profile_id: str | None = None
+) -> tuple[float, float]:
     """Explicit coordinates, or the default spot's if none were given."""
-    _, latitude, longitude, _ = _location(None, lat, lng)
+    _, latitude, longitude, _ = _location(None, lat, lng, profile_id)
     return latitude, longitude
 
 
-def _saved_match(query: str) -> tuple[str, Spot] | None:
+def _saved_match(query: str, profile_id: str | None = None) -> tuple[str, Spot] | None:
     """A saved spot whose key, name or alias matches the query."""
     target = normalize_place(query)
     if not target:
         return None
-    for key, spot in load_spots().items():
+    for key, spot in load_spots(spots_path(profile_id)).items():
         for candidate in (key, spot.name, *spot.aliases):
             if normalize_place(candidate) == target:
                 return key, spot
     return None
 
 
-def _default_source() -> str | None:
+def _default_source(profile_id: str | None = None) -> str | None:
     """Where the effective default spot comes from, if there is one."""
+    if profile_id is not None:
+        return "spots.json" if get_default_spot(profile_id) else None
     if os.environ.get("SURF_PAL_DEFAULT_SPOT", "").strip():
         return "SURF_PAL_DEFAULT_SPOT"
     return "spots.json" if get_default_spot() else None
@@ -504,6 +544,7 @@ async def surf_forecast(
     ] = False,
     units: UnitArg = None,
     timezone: TimezoneArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Surf forecast for a break: waves, swell, wind, water temperature and a 0-10 score.
 
@@ -539,8 +580,8 @@ async def surf_forecast(
         requested interval, each with score, rating, factors, model spread and a
         confidence label).
     """
-    name, latitude, longitude, resolved = _location(spot, lat, lng)
-    tz = resolve_timezone(timezone or get_default_timezone())
+    name, latitude, longitude, resolved = _location(spot, lat, lng, profile_id)
+    tz = _resolve_tz(timezone, latitude, longitude)
     chosen_units = unit_system(units or get_default_units())
     chosen_source = source or get_default_source()
     start_dt, end_dt = _window(start, end, hours, tz)
@@ -604,6 +645,7 @@ async def tide_extremes(
     datum: DatumArg = "MSL",
     units: UnitArg = None,
     timezone: TimezoneArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """High and low tide times for a coordinate, from the nearest tide station.
 
@@ -625,11 +667,11 @@ async def tide_extremes(
         A dict with `extremes` (time, local time, height and type), `station`,
         `window`, `units`, `timezone` and `quota`.
     """
-    tz = resolve_timezone(timezone or get_default_timezone())
+    lat, lng = _resolve_coords(lat, lng, profile_id)
+    tz = _resolve_tz(timezone, lat, lng)
     chosen_units = unit_system(units or get_default_units())
     start_dt, end_dt = _window(start, end, hours, tz)
 
-    lat, lng = _resolve_coords(lat, lng)
     provider = get_provider()
     _require_capability(provider, Capability.TIDE_EXTREMES, "tide extremes")
 
@@ -698,6 +740,7 @@ async def tide_sea_level(
     ] = 1,
     units: UnitArg = None,
     timezone: TimezoneArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Hour-by-hour sea level (tide height) for a coordinate, from a tide station.
 
@@ -720,11 +763,11 @@ async def tide_sea_level(
         A dict with `sea_level` rows (UTC and local time, level plus trend vs the
         previous row), `basis`, `station`, `units`, `timezone` and `quota`.
     """
-    tz = resolve_timezone(timezone or get_default_timezone())
+    lat, lng = _resolve_coords(lat, lng, profile_id)
+    tz = _resolve_tz(timezone, lat, lng)
     chosen_units = unit_system(units or get_default_units())
     start_dt, end_dt = _window(start, end, hours, tz)
 
-    lat, lng = _resolve_coords(lat, lng)
     provider = get_provider()
     _require_capability(provider, Capability.SEA_LEVEL, "sea level")
 
@@ -788,6 +831,7 @@ async def astronomy(
     start: WhenArg = None,
     days: Annotated[int, Field(ge=1, le=14, description="How many days of data (default 3).")] = 3,
     timezone: TimezoneArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Sunrise, sunset, dawn/dusk and moon data for a coordinate.
 
@@ -805,17 +849,19 @@ async def astronomy(
         A dict with `days`: per-day sunrise/sunset, dawn and dusk windows, daylight
         hours and moon phase; plus `timezone` and `quota`.
     """
-    tz = resolve_timezone(timezone or get_default_timezone())
+    lat, lng = _resolve_coords(lat, lng, profile_id)
+    tz = _resolve_tz(timezone, lat, lng)
     start_dt = parse_when(start, default=now_utc(), tz=tz)
     assert start_dt is not None
-    end_dt = start_dt + timedelta(days=max(1, days))
-
-    lat, lng = _resolve_coords(lat, lng)
+    first_date = start_dt.astimezone(tz).date()
+    last_date = first_date + timedelta(days=max(1, days) - 1)
+    query_start = start_of_local_day(first_date, tz)
+    query_end = start_of_local_day(last_date + timedelta(days=1), tz)
     provider = get_provider()
     _require_capability(provider, Capability.ASTRONOMY, "astronomy")
 
     days = await provider.fetch_astronomy(
-        AstronomyQuery(lat=lat, lng=lng, start=start_dt, end=end_dt, timezone=str(tz))
+        AstronomyQuery(lat=lat, lng=lng, start=query_start, end=query_end, timezone=str(tz))
     )
     rows = [astronomy_day_dict(day, tz) for day in days]
 
@@ -861,6 +907,7 @@ async def fetch_point_data(
     ] = 1,
     source: SourceArg = None,
     timezone: TimezoneArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Raw Stormglass point data for parameters the surf tools do not cover.
 
@@ -889,8 +936,8 @@ async def fetch_point_data(
         `timezone`, `quota` and either `hours` (raw per-source values) or
         `elevation` for the elevation endpoint.
     """
-    lat, lng = _resolve_coords(lat, lng)
-    tz = resolve_timezone(timezone or get_default_timezone())
+    lat, lng = _resolve_coords(lat, lng, profile_id)
+    tz = _resolve_tz(timezone, lat, lng)
     chosen_source = source or get_default_source()
     start_dt, end_dt = _window(start, end, hours, tz)
 
@@ -972,6 +1019,7 @@ async def find_tide_stations(
         float, Field(gt=0, le=2000, description="Search radius in kilometres.")
     ] = 150,
     limit: Annotated[int, Field(ge=1, le=50, description="Maximum stations to return.")] = 10,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """List tide stations near a coordinate, closest first.
 
@@ -987,7 +1035,7 @@ async def find_tide_stations(
     Returns:
         A dict with `stations` (name, coordinates, distance, source) and `quota`.
     """
-    lat, lng = _resolve_coords(lat, lng)
+    lat, lng = _resolve_coords(lat, lng, profile_id)
     provider = get_provider()
     _require_capability(provider, Capability.TIDE_STATIONS, "tide stations")
 
@@ -1031,6 +1079,7 @@ async def get_elevation(
         Field(ge=-180, le=180, description="Longitude. Omit to use the default spot."),
     ] = None,
     units: UnitArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Seabed or land elevation at a coordinate (bathymetry for a break).
 
@@ -1045,7 +1094,7 @@ async def get_elevation(
     Returns:
         A dict with `elevation` (height plus unit), the dataset used and `quota`.
     """
-    lat, lng = _resolve_coords(lat, lng)
+    lat, lng = _resolve_coords(lat, lng, profile_id)
     chosen_units = unit_system(units or get_default_units())
     provider = get_provider()
     _require_capability(provider, Capability.ELEVATION, "elevation")
@@ -1069,7 +1118,7 @@ async def get_elevation(
 
 @mcp.tool()
 @_tool_errors
-async def list_spots() -> dict[str, Any]:
+async def list_spots(profile_id: ProfileArg = None) -> dict[str, Any]:
     """List saved surf spots that can be used by name instead of lat/lng.
 
     Spots live in a JSON file (default ``./spots.json`` or
@@ -1080,7 +1129,7 @@ async def list_spots() -> dict[str, Any]:
         A dict with `spots` (name, coordinates, facing, ideal ranges, notes),
         `file` (the path that was read) and a hint when nothing is configured.
     """
-    path = spots_path()
+    path = spots_path(profile_id)
     try:
         spots = load_spots(path)
     except ValueError as exc:
@@ -1089,8 +1138,8 @@ async def list_spots() -> dict[str, Any]:
     unique = {id(spot): spot for spot in spots.values()}
     result: dict[str, Any] = {
         "file": str(path),
-        "default": get_default_spot(),
-        "default_source": _default_source(),
+        "default": get_default_spot(profile_id),
+        "default_source": _default_source(profile_id),
         "spots": [spot.to_dict() for spot in sorted(unique.values(), key=lambda s: s.name)],
     }
     if not result["spots"]:
@@ -1157,6 +1206,7 @@ async def save_spot(
         bool,
         Field(description="Make this the spot used when a tool is called without coordinates."),
     ] = False,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Save or update a surf spot so it can be used by name.
 
@@ -1186,7 +1236,8 @@ async def save_spot(
         the list of saved `spots`, plus a note when the default did not change.
     """
     key = slugify(name)
-    first_spot = not load_spots()
+    path = spots_path(profile_id)
+    first_spot = not load_spots(path)
     spot = Spot(
         name=name.strip(),
         lat=lat,
@@ -1203,17 +1254,17 @@ async def save_spot(
         notes=(notes or "").strip(),
     )
     use_default = make_default or first_spot
-    path = save_spot_to_file(spot, key, make_default=use_default)
+    path = save_spot_to_file(spot, key, make_default=use_default, path=path)
 
-    effective = get_default_spot()
+    effective = get_default_spot(profile_id)
     result: dict[str, Any] = {
         "saved": True,
         "key": key,
         "spot": spot.to_dict(),
         "default": effective,
-        "default_source": _default_source(),
+        "default_source": _default_source(profile_id),
         "file": str(path),
-        "spots": sorted({saved.name for saved in load_spots().values()}),
+        "spots": sorted({saved.name for saved in load_spots(path).values()}),
     }
     if use_default and effective and effective.lower() not in {key, *spot.aliases}:
         result["note"] = (
@@ -1232,6 +1283,7 @@ async def save_spot(
 @_tool_errors
 async def set_default_spot(
     name: Annotated[str, Field(min_length=1, description="Saved spot name or alias.")],
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Choose the spot used when a tool is called without coordinates.
 
@@ -1246,12 +1298,13 @@ async def set_default_spot(
         A dict with `default`, `key`, `spot`, `file` and `default_source`; `note`
         explains when `SURF_PAL_DEFAULT_SPOT` overrides the file.
     """
-    key, spot = resolve_spot_key(name)
-    path = set_file_default(key)
-    effective = get_default_spot()
+    path = spots_path(profile_id)
+    key, spot = resolve_spot_key(name, path)
+    path = set_file_default(key, path)
+    effective = get_default_spot(profile_id)
     result: dict[str, Any] = {
         "default": effective,
-        "default_source": _default_source(),
+        "default_source": _default_source(profile_id),
         "key": key,
         "spot": spot.to_dict(),
         "file": str(path),
@@ -1276,6 +1329,7 @@ async def find_spot(
         ),
     ],
     limit: Annotated[int, Field(ge=1, le=10, description="Maximum candidates (default 5).")] = 5,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Find a beach by name and return coordinate candidates.
 
@@ -1292,7 +1346,7 @@ async def find_spot(
         A dict with `found`, `candidates` (name, coordinates, region, kind, and
         `saved_as` when already saved), `source` and a `next` hint.
     """
-    saved = _saved_match(query)
+    saved = _saved_match(query, profile_id)
     if saved is not None:
         key, spot = saved
         return {
@@ -1325,7 +1379,7 @@ async def find_spot(
             ),
         }
 
-    saved_spots = load_spots()
+    saved_spots = load_spots(spots_path(profile_id))
     candidates: list[dict[str, Any]] = []
     for place in places:
         item = place.to_dict()
@@ -1362,6 +1416,7 @@ async def describe_spot(
         Field(description="Also fetch seabed/land elevation (costs one Stormglass request)."),
     ] = False,
     units: UnitArg = None,
+    profile_id: ProfileArg = None,
 ) -> dict[str, Any]:
     """Propose what is known about a coordinate: nearby name, facing, offshore wind.
 
@@ -1481,7 +1536,7 @@ async def describe_spot(
 
 @mcp.tool()
 @_tool_errors
-async def check_api_key() -> dict[str, Any]:
+async def check_api_key(profile_id: ProfileArg = None) -> dict[str, Any]:
     """Verify the Stormglass API key and report today's quota usage.
 
     Cheap call (tide station list, no quota cost). Run it after configuring the
